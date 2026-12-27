@@ -22,13 +22,13 @@ jobs:
           persist-credentials: false
       - name: Deploy over SSH
         env:
-          OCI_HOST: ${{ vars.OCI_HOST }}
-          OCI_USER: ${{ vars.OCI_USER }}
+          OCI_HOST: ${{ vars.OCI_HOST || secrets.OCI_HOST }}
+          OCI_USER: ${{ vars.OCI_USER || secrets.OCI_USER }}
           OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
           OCI_KNOWN_HOSTS: ${{ secrets.OCI_KNOWN_HOSTS }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           API_TOKEN: ${{ secrets.API_TOKEN }}
-          FITNESS_HOST: ${{ vars.FITNESS_HOST }}
+          FITNESS_HOST: ${{ vars.FITNESS_HOST || secrets.FITNESS_HOST }}
           COACH_EXTERNAL: ${{ vars.COACH_EXTERNAL }}
           COACH_URL: ${{ vars.COACH_URL }}
           COACH_KEY: ${{ secrets.COACH_KEY }}
@@ -37,9 +37,9 @@ jobs:
           MCP_ALLOWED_ORIGINS: ${{ vars.MCP_ALLOWED_ORIGINS }}
           ZEPP_TOKEN: ${{ secrets.ZEPP_TOKEN }}
           ZEPP_USER_ID: ${{ secrets.ZEPP_USER_ID }}
-          ZEPP_BASE_URL: ${{ vars.ZEPP_BASE_URL }}
+          ZEPP_BASE_URL: ${{ vars.ZEPP_BASE_URL || secrets.ZEPP_BASE_URL }}
           USDA_FDC_API_KEY: ${{ secrets.USDA_FDC_API_KEY }}
-          OPENFOODFACTS_CONTACT_EMAIL: ${{ vars.OPENFOODFACTS_CONTACT_EMAIL }}
+          OPENFOODFACTS_CONTACT_EMAIL: ${{ vars.OPENFOODFACTS_CONTACT_EMAIL || secrets.OPENFOODFACTS_CONTACT_EMAIL }}
         shell: bash
         run: |
           set -euo pipefail
