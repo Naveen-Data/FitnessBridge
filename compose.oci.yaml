@@ -1,30 +1,36 @@
 services:
-  db:
-    restart: unless-stopped
   api:
+    build: ./backend
     image: ${FITNESS_IMAGE:-fitnessbridge-api:local}
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
+    network_mode: host
+    command: ["sh", "-c", "alembic upgrade head && exec uvicorn main:app --host 127.0.0.1 --port 8000 --no-access-log"]
     environment:
-      MCP_ALLOWED_HOSTS: ${FITNESS_HOST:?set FITNESS_HOST}
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      API_TOKEN: ${API_TOKEN:?set API_TOKEN}
+      COACH_EXTERNAL: ${COACH_EXTERNAL:-false}
+      COACH_URL: ${COACH_URL:-}
+      COACH_KEY: ${COACH_KEY:-}
+      COACH_MODEL: ${COACH_MODEL:-}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-${FITNESS_HOST:?set FITNESS_HOST},localhost,127.0.0.1}
+      MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-https://${FITNESS_HOST:?set FITNESS_HOST}}
       ZEPP_TOKEN: ${ZEPP_TOKEN:-}
       ZEPP_USER_ID: ${ZEPP_USER_ID:-}
       ZEPP_BASE_URL: ${ZEPP_BASE_URL:-https://api-mifit-us2.zepp.com}
       USDA_FDC_API_KEY: ${USDA_FDC_API_KEY:-}
       OPENFOODFACTS_CONTACT_EMAIL: ${OPENFOODFACTS_CONTACT_EMAIL:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
   proxy:
     image: caddy:2-alpine
     restart: unless-stopped
+    network_mode: host
     depends_on:
       - api
-    command: ["caddy", "reverse-proxy", "--from", "${FITNESS_HOST:?set FITNESS_HOST}", "--to", "api:8000"]
-    ports:
-      - "80:80"
-      - "443:443"
+    command: ["caddy", "reverse-proxy", "--from", "${FITNESS_HOST:?set FITNESS_HOST}", "--to", "127.0.0.1:8000"]
     volumes:
       - certificates:/data
       - proxy-config:/config

@@ -1,5 +1,7 @@
 name: Deploy FitnessBridge to OCI
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -24,21 +26,67 @@ jobs:
           OCI_USER: ${{ vars.OCI_USER }}
           OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
           OCI_KNOWN_HOSTS: ${{ secrets.OCI_KNOWN_HOSTS }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          API_TOKEN: ${{ secrets.API_TOKEN }}
+          FITNESS_HOST: ${{ vars.FITNESS_HOST }}
+          COACH_EXTERNAL: ${{ vars.COACH_EXTERNAL }}
+          COACH_URL: ${{ vars.COACH_URL }}
+          COACH_KEY: ${{ secrets.COACH_KEY }}
+          COACH_MODEL: ${{ vars.COACH_MODEL }}
+          MCP_ALLOWED_HOSTS: ${{ vars.MCP_ALLOWED_HOSTS }}
+          MCP_ALLOWED_ORIGINS: ${{ vars.MCP_ALLOWED_ORIGINS }}
+          ZEPP_TOKEN: ${{ secrets.ZEPP_TOKEN }}
+          ZEPP_USER_ID: ${{ secrets.ZEPP_USER_ID }}
+          ZEPP_BASE_URL: ${{ vars.ZEPP_BASE_URL }}
+          USDA_FDC_API_KEY: ${{ secrets.USDA_FDC_API_KEY }}
+          OPENFOODFACTS_CONTACT_EMAIL: ${{ vars.OPENFOODFACTS_CONTACT_EMAIL }}
         shell: bash
         run: |
           set -euo pipefail
           : "${OCI_HOST:?Set OCI_HOST}" "${OCI_USER:?Set OCI_USER}"
           : "${OCI_SSH_KEY:?Set OCI_SSH_KEY}" "${OCI_KNOWN_HOSTS:?Set OCI_KNOWN_HOSTS}"
+          : "${DATABASE_URL:?Set DATABASE_URL}" "${API_TOKEN:?Set API_TOKEN}" "${FITNESS_HOST:?Set FITNESS_HOST}"
           umask 077
           keys=$(mktemp -d)
-          trap 'rm -rf "$keys"' EXIT
+          env_payload=$(mktemp)
+          trap 'rm -rf "$keys"; rm -f "$env_payload"' EXIT
           printf '%s\n' "$OCI_SSH_KEY" > "$keys/key"
           printf '%s\n' "$OCI_KNOWN_HOSTS" > "$keys/known_hosts"
           unset OCI_SSH_KEY OCI_KNOWN_HOSTS
+          python3 - "$env_payload" <<'PY'
+          import os, re, sys
+          from urllib.parse import urlsplit
+          db = urlsplit(os.environ["DATABASE_URL"])
+          if db.scheme not in ("postgresql", "postgresql+psycopg") or not all(
+              (db.hostname, db.username, db.password, db.path.strip("/"))
+          ):
+              raise SystemExit("DATABASE_URL must include PostgreSQL credentials, host and database")
+          if db.port == 0 or db.fragment:
+              raise SystemExit("Invalid port or fragment in DATABASE_URL")
+          if db.hostname == "db" or db.path != "/fitness" or db.username != "fitness_app":
+              raise SystemExit("Use the VM-reachable PostgreSQL host and fitness_app database account for fitness")
+          if len(os.environ["API_TOKEN"]) < 32:
+              raise SystemExit("API_TOKEN must be at least 32 characters")
+          if not re.fullmatch(r"[a-zA-Z0-9.-]+", os.environ["FITNESS_HOST"]):
+              raise SystemExit("FITNESS_HOST must be a hostname")
+          fields = (
+              "DATABASE_URL", "API_TOKEN", "FITNESS_HOST", "COACH_EXTERNAL", "COACH_URL",
+              "COACH_KEY", "COACH_MODEL", "MCP_ALLOWED_HOSTS", "MCP_ALLOWED_ORIGINS",
+              "ZEPP_TOKEN", "ZEPP_USER_ID", "ZEPP_BASE_URL", "USDA_FDC_API_KEY", "OPENFOODFACTS_CONTACT_EMAIL",
+          )
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              for key in fields:
+                  value = os.environ.get(key, "")
+                  if not value:
+                      continue
+                  if any(c in value for c in ("\n", "\r", "'", "\\")):
+                      raise SystemExit(f"Invalid character in {key}")
+                  f.write(f"{key}='{value}'\n")
+          PY
           remote=(ssh -i "$keys/key" -o BatchMode=yes -o IdentitiesOnly=yes
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys/known_hosts"
             -o ConnectTimeout=20 -- "$OCI_USER@$OCI_HOST")
           release="fitnessbridge/releases/$GITHUB_SHA"
-          git archive HEAD backend compose.yaml compose.oci.yaml deploy/oci.sh |
+          git archive HEAD backend compose.oci.yaml deploy/oci.sh |
             "${remote[@]}" "umask 077 && mkdir -p '$release' && tar -xf - -C '$release'"
-          "${remote[@]}" "cd '$release' && bash deploy/oci.sh '$GITHUB_SHA'"
+          "${remote[@]}" "cd '$release' && bash deploy/oci.sh '$GITHUB_SHA'" < "$env_payload"
