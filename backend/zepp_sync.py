@@ -137,9 +137,19 @@ def import_recovery(day: date, timezone: str = "UTC"):
         wake = datetime.fromisoformat(sleep["end"]).astimezone(tz)
         onset = datetime.fromisoformat(sleep["start"]).astimezone(tz)
         source_day = date.fromisoformat(sleep["fetched_from"])
-        origin = datetime.combine(source_day, time.min, tz)
         if wake.date() != day or not onset < wake <= now or source_day not in (day, day - timedelta(days=1)):
             stages = []
+        # A wake-day record can still encode stage offsets from the previous
+        # midnight. Anchor the minute scale to the reported session onset.
+        first = next(
+            (s["start_minute"] for s in stages
+             if type(s.get("start_minute")) is int and 0 <= s["start_minute"] < 4320),
+            None,
+        )
+        origin = datetime.combine(source_day, time.min, tz)
+        if first is not None:
+            offset = onset - (origin + timedelta(minutes=first))
+            origin += timedelta(days=round(offset / timedelta(days=1)))
     except (KeyError, ValueError, TypeError, OverflowError):
         stages = []
     for stage in stages:
