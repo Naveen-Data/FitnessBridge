@@ -57,3 +57,7 @@ response = httpx.get(sys.argv[1], headers={"Authorization": "Bearer " + os.envir
 response.raise_for_status()
 ' "$url/api/v1/goals"
 ln -sfn "$PWD" "$root/current"
+if docker container inspect fitnessbridge-proxy-1 >/dev/null 2>&1; then
+  docker stop fitnessbridge-proxy-1
+  docker rm fitnessbridge-proxy-1
+fi

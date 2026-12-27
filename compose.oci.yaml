@@ -24,16 +24,3 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
-  proxy:
-    image: caddy:2-alpine
-    restart: unless-stopped
-    network_mode: host
-    depends_on:
-      - api
-    command: ["caddy", "reverse-proxy", "--from", "${FITNESS_HOST:?set FITNESS_HOST}", "--to", "127.0.0.1:8000"]
-    volumes:
-      - certificates:/data
-      - proxy-config:/config
-volumes:
-  certificates:
-  proxy-config:
