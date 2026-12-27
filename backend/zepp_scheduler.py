@@ -1,0 +1,53 @@
+import logging
+import signal
+import time
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from fastapi import HTTPException
+
+from zepp_sync import import_chart_range, import_recovery, import_steps
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("zepp.scheduler")
+ZONE = ZoneInfo("Asia/Kolkata")
+INTERVAL_SECONDS = 3600
+
+
+def _timeout(_signal, _frame):
+    raise TimeoutError("Zepp sync exceeded its time limit")
+
+
+def sync_day(day: date) -> None:
+    for operation, call in (
+        ("recovery", lambda: import_recovery(day, ZONE.key)),
+        ("steps", lambda: import_steps(day)),
+        ("charts", lambda: import_chart_range(day, day)),
+    ):
+        try:
+            signal.alarm(120)
+            result = call()
+            logger.info("Zepp %s sync completed for %s: %s", operation, day, result)
+        except HTTPException as exc:
+            logger.error("Zepp %s sync failed for %s (HTTP %s): %s", operation, day, exc.status_code, exc.detail)
+        except Exception as exc:
+            logger.error("Zepp %s sync failed for %s (%s)", operation, day, type(exc).__name__)
+        finally:
+            signal.alarm(0)
+
+
+def run() -> None:
+    signal.signal(signal.SIGALRM, _timeout)
+    last_day = None
+    while True:
+        today = datetime.now(ZONE).date()
+        if last_day != today:
+            # Re-import yesterday's recovery to catch sleep finalized after midnight.
+            sync_day(today - timedelta(days=1))
+            last_day = today
+        sync_day(today)
+        time.sleep(INTERVAL_SECONDS)
+
+
+if __name__ == "__main__":
+    run()

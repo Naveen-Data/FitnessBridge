@@ -59,7 +59,7 @@ def import_steps(day: date):
     if not token or not user:
         raise HTTPException(503, "Zepp credentials missing")
     try:
-        client = ZeppClient(token, user, "https://api-mifit-us2.zepp.com")
+        client = ZeppClient(token, user, os.getenv("ZEPP_BASE_URL", "https://api-mifit-us2.zepp.com"))
         result = client.get_steps(day.isoformat())
     except ZeppAuthError:
         raise HTTPException(502, "Check Zepp credentials") from None
@@ -89,7 +89,7 @@ def import_recovery(day: date, timezone: str = "UTC"):
     if not token or not user:
         raise HTTPException(503, "Zepp credentials missing")
     try:
-        client = ZeppClient(token, user, "https://api-mifit-us2.zepp.com")
+        client = ZeppClient(token, user, os.getenv("ZEPP_BASE_URL", "https://api-mifit-us2.zepp.com"))
         readings = client.get_heart_rate(day.isoformat())
         sleep = client.get_sleep(day.isoformat()) or {}
     except ZeppAuthError:

@@ -17,6 +17,7 @@ services:
       ZEPP_TOKEN: ${ZEPP_TOKEN:-}
       ZEPP_USER_ID: ${ZEPP_USER_ID:-}
       ZEPP_BASE_URL: ${ZEPP_BASE_URL:-https://api-mifit-us2.zepp.com}
+      TZ: Asia/Kolkata
       USDA_FDC_API_KEY: ${USDA_FDC_API_KEY:-}
       OPENFOODFACTS_CONTACT_EMAIL: ${OPENFOODFACTS_CONTACT_EMAIL:-}
     healthcheck:
@@ -24,3 +25,18 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+  zepp-sync:
+    image: ${FITNESS_IMAGE:-fitnessbridge-api:local}
+    restart: unless-stopped
+    network_mode: host
+    command: ["python", "zepp_scheduler.py"]
+    working_dir: /app
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      ZEPP_TOKEN: ${ZEPP_TOKEN:-}
+      ZEPP_USER_ID: ${ZEPP_USER_ID:-}
+      ZEPP_BASE_URL: ${ZEPP_BASE_URL:-https://api-mifit-us2.zepp.com}
+      TZ: Asia/Kolkata
