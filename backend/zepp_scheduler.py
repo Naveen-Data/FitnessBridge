@@ -11,7 +11,7 @@ from zepp_sync import import_chart_range, import_recovery, import_steps
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("zepp.scheduler")
 ZONE = ZoneInfo("Asia/Kolkata")
-INTERVAL_SECONDS = 3600
+INTERVAL_SECONDS = 10 * 60
 
 
 def _timeout(_signal, _frame):
@@ -40,13 +40,14 @@ def run() -> None:
     signal.signal(signal.SIGALRM, _timeout)
     last_day = None
     while True:
+        started = time.monotonic()
         today = datetime.now(ZONE).date()
         if last_day != today:
             # Re-import yesterday's recovery to catch sleep finalized after midnight.
             sync_day(today - timedelta(days=1))
             last_day = today
         sync_day(today)
-        time.sleep(INTERVAL_SECONDS)
+        time.sleep(max(0, INTERVAL_SECONDS - (time.monotonic() - started)))
 
 
 if __name__ == "__main__":
