@@ -1,0 +1,44 @@
+name: Deploy FitnessBridge to OCI
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: fitnessbridge-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Deploy over SSH
+        env:
+          OCI_HOST: ${{ vars.OCI_HOST }}
+          OCI_USER: ${{ vars.OCI_USER }}
+          OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+          OCI_KNOWN_HOSTS: ${{ secrets.OCI_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${OCI_HOST:?Set OCI_HOST}" "${OCI_USER:?Set OCI_USER}"
+          : "${OCI_SSH_KEY:?Set OCI_SSH_KEY}" "${OCI_KNOWN_HOSTS:?Set OCI_KNOWN_HOSTS}"
+          umask 077
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"' EXIT
+          printf '%s\n' "$OCI_SSH_KEY" > "$keys/key"
+          printf '%s\n' "$OCI_KNOWN_HOSTS" > "$keys/known_hosts"
+          unset OCI_SSH_KEY OCI_KNOWN_HOSTS
+          remote=(ssh -i "$keys/key" -o BatchMode=yes -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys/known_hosts"
+            -o ConnectTimeout=20 -- "$OCI_USER@$OCI_HOST")
+          release="fitnessbridge/releases/$GITHUB_SHA"
+          git archive HEAD backend compose.yaml compose.oci.yaml deploy/oci.sh |
+            "${remote[@]}" "umask 077 && mkdir -p '$release' && tar -xf - -C '$release'"
+          "${remote[@]}" "cd '$release' && bash deploy/oci.sh '$GITHUB_SHA'"

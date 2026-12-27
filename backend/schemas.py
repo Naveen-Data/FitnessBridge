@@ -1,0 +1,210 @@
+from datetime import date as Date
+from typing import Annotated, Literal
+from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    model_validator,
+)
+
+
+def zone(value):
+    try:
+        ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError("Invalid time zone") from exc
+    return value
+
+
+Zone = Annotated[str, AfterValidator(zone)]
+Name = Annotated[str, Field(min_length=1, max_length=120)]
+Amount = Annotated[float, Field(ge=0, le=20000)]
+Mass = Annotated[float, Field(ge=0.1, le=1000)]
+Metric = Literal[
+    "steps",
+    "activeCalories",
+    "heartRate",
+    "restingHeartRate",
+    "hrv",
+    "sleep",
+    "oxygen",
+    "weight",
+    "workout",
+]
+units = {
+    "steps": "count",
+    "activeCalories": "kcal",
+    "heartRate": "bpm",
+    "restingHeartRate": "bpm",
+    "hrv": "ms",
+    "sleep": "min",
+    "oxygen": "%",
+    "weight": "kg",
+    "workout": "min",
+}
+
+
+class Model(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, allow_inf_nan=False
+    )
+
+
+class Sample(Model):
+    uuid: UUID
+    metric: Metric
+    start: AwareDatetime
+    end: AwareDatetime
+    source: Annotated[str, Field(min_length=1, max_length=512)]
+    unit: str
+    value: float | None = Field(None, ge=0, le=1e9)
+    stage: Literal["core", "deep", "rem", "awake", "asleep", "inBed"] | None = None
+    workout: Name | None = None
+
+    @model_validator(mode="after")
+    def validate_sample(self):
+        if self.start > self.end or self.unit != units[self.metric]:
+            raise ValueError("Invalid interval or unit")
+        if self.metric == "sleep" and self.stage is None:
+            raise ValueError("Missing stage")
+        if self.metric not in ("workout", "sleep") and self.value is None:
+            raise ValueError("Missing value")
+        return self
+
+
+class Batch(Model):
+    metric: Metric
+    samples: list[Sample] = Field(max_length=2000)
+    deletedIds: list[UUID] = Field(max_length=2000)
+    timeZone: Zone
+
+    @model_validator(mode="after")
+    def validate_batch(self):
+        if any(s.metric != self.metric for s in self.samples):
+            raise ValueError("Mixed metric batch")
+        return self
+
+
+class Ingredient(Model):
+    name: Name
+    quantity: Annotated[float, Field(gt=0, le=100000)]
+    preparation: Annotated[str, Field(min_length=1, max_length=40)]
+    source: Literal["indb", "usda", "open_food_facts", "custom"] = "custom"
+    sourceId: Annotated[str, Field(min_length=1, max_length=180)] | None = None
+    nutrientsPer100g: "NutritionProfile | None" = None
+
+
+class NutritionProfile(Model):
+    caloriesKcal: Amount | None = None
+    proteinG: Amount | None = None
+    carbsG: Amount | None = None
+    fatG: Amount | None = None
+    fiberG: Amount | None = None
+    micronutrients: dict[str, Amount] = Field(default_factory=dict, max_length=80)
+
+
+class CustomNutritionFood(Model):
+    name: Name
+    brand: Annotated[str, Field(max_length=240)] | None = None
+    nutrientsPer100g: NutritionProfile
+
+    @model_validator(mode="after")
+    def validate_nutrients(self):
+        if not any(value is not None for value in (
+            self.nutrientsPer100g.caloriesKcal,
+            self.nutrientsPer100g.proteinG,
+            self.nutrientsPer100g.carbsG,
+            self.nutrientsPer100g.fatG,
+            self.nutrientsPer100g.fiberG,
+        )) and not self.nutrientsPer100g.micronutrients:
+            raise ValueError("Enter at least one nutrient value")
+        return self
+
+
+class LogEntry(Model):
+    requestId: Annotated[str, Field(min_length=1, max_length=160)] | None = None
+
+
+class Food(LogEntry):
+    date: Date
+    name: Name
+    mealType: Literal["breakfast", "lunch", "snack", "dinner"] = "snack"
+    notes: Annotated[str, Field(max_length=2000)] = ""
+    calories: Amount | None = None
+    protein: Amount | None = None
+    carbs: Amount | None = None
+    fat: Amount | None = None
+    fiber: Amount | None = None
+    micronutrients: dict[str, Amount] = Field(default_factory=dict, max_length=80)
+    ingredients: list[Ingredient] = Field(default_factory=list, max_length=100)
+
+
+class Weight(LogEntry):
+    date: Date
+    weight: Mass
+
+
+class Lift(Model):
+    reps: int = Field(ge=1, le=1000)
+    weight: float = Field(ge=0, le=2000)
+    setType: Literal["normal", "warm_up", "drop_set", "failure"] = "normal"
+
+
+class Exercise(Model):
+    name: Name
+    sets: list[Lift] = Field(min_length=1, max_length=100)
+
+
+class Workout(LogEntry):
+    startedAt: AwareDatetime | None = None
+    date: Date
+    name: Name
+    source: Literal["fitnessbridge", "zepp", "apple_health"] = "fitnessbridge"
+    sourceId: Annotated[str, Field(min_length=1, max_length=160)] | None = None
+    activityType: Literal[
+        "strength", "running", "hyrox", "boxing", "swimming", "cycling", "mma", "custom"
+    ] = "strength"
+    exercises: list[Exercise] = Field(default_factory=list, max_length=100)
+    split: str | None = Field(None, max_length=80)
+    workoutDay: str | None = Field(None, max_length=80)
+    muscleGroups: list[Name] = Field(default_factory=list, max_length=30)
+    activityData: dict[str, str | float | int | bool | None] = Field(
+        default_factory=dict, max_length=40
+    )
+    notes: str | None = Field(None, max_length=2000)
+
+    @model_validator(mode="after")
+    def validate_source_id(self):
+        if self.source != "fitnessbridge" and self.sourceId is None:
+            raise ValueError("Synced workouts require a stable sourceId")
+        return self
+
+
+class WorkoutMerge(Model):
+    ids: list[int] = Field(min_length=2, max_length=50)
+
+
+class Goals(Model):
+    calories: Amount | None = None
+    protein: Amount | None = None
+    carbs: Amount | None = None
+    fat: Amount | None = None
+    currentWeight: Mass | None = None
+    targetWeight: Mass | None = None
+    heightCm: Annotated[float, Field(ge=80, le=250)] | None = None
+    goalType: Literal["lose_weight", "maintain", "build_muscle", "gain_weight"] | None = None
+
+
+class Report(Model):
+    timeZone: Zone = "UTC"
+    period: Literal["daily", "weekly"] = "daily"
+
+
+class Chat(Model):
+    timeZone: Zone = "UTC"
+    message: str = Field(min_length=1, max_length=1000)

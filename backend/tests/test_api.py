@@ -1,0 +1,529 @@
+from datetime import datetime
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, func, select, text
+
+import db
+import main
+import mcp_server
+import orchestrator
+
+
+@pytest.fixture
+def client(monkeypatch):
+    schema = "test_" + uuid4().hex
+    engine = create_engine(db.url, connect_args={"options": f"-c search_path={schema}"})
+    with engine.begin() as conn:
+        conn.execute(text(f"CREATE SCHEMA {schema}"))
+    try:
+        db.metadata.create_all(engine)
+        monkeypatch.setattr(db, "engine", engine)
+        monkeypatch.setenv("COACH_EXTERNAL", "false")
+        with TestClient(
+            main.app,
+            base_url="http://test/api/v1/",
+            headers={"Authorization": "Bearer " + main.token},
+        ) as client:
+            yield client
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+        engine.dispose()
+
+
+day = "2026-03-08"
+
+
+def sample(source="Zepp", **attrs):
+    return dict(
+        uuid=str(uuid4()),
+        source=source,
+        start=day + "T00:00:00-05:00",
+        end=day + "T04:00:00-04:00",
+        **attrs,
+    )
+
+
+def sync(client, metric, samples, deleted=None):
+    return client.post(
+        "sync",
+        json={
+            "metric": metric,
+            "samples": samples,
+            "deletedIds": deleted or [],
+            "timeZone": "America/New_York",
+        },
+    )
+
+
+def daily(client):
+    return client.get(
+        "daily", params={"date": day, "timeZone": "America/New_York"}
+    ).json()
+
+
+def test_auth_and_validation(client):
+    assert client.get("daily", headers={"Authorization": "bad"}).status_code == 401
+    assert client.get("daily?timeZone=bad").status_code == 422
+    bad = sample(metric="steps", unit="kg", value=123)
+    result = sync(client, "steps", [bad])
+    assert result.status_code == 422 and bad["uuid"] not in result.text
+
+
+def test_coach_specialists_route_domains_and_keep_one_answer_call(monkeypatch):
+    assert [agent.topic for agent in orchestrator.selected_agents("How was my sleep?")] == [
+        "recovery"
+    ]
+    assert [
+        agent.topic for agent in orchestrator.selected_agents("food and workout")
+    ] == ["nutrition", "training"]
+    assert [agent.topic for agent in orchestrator.selected_agents("How am I doing?")] == [
+        "recovery",
+        "nutrition",
+        "training",
+        "weight",
+    ]
+
+    calls = []
+    monkeypatch.setattr(
+        orchestrator,
+        "answer",
+        lambda summary, system_prompt=None, question="": calls.append(
+            (summary, system_prompt, question)
+        )
+        or {"text": summary},
+    )
+    result = orchestrator.orchestrate([], {}, "daily", "sleep and protein")
+    assert result["text"].count("specialist facts:") == 2
+    assert len(calls) == 1
+    assert calls[0][2] == "sleep and protein"
+
+
+def test_coach_week_intent_and_question_reach_provider(monkeypatch):
+    days = [{"sleep": 10}, {"sleep": 20}]
+    assert "15 min asleep" in orchestrator.SPECIALISTS[0].run(days, {}, "daily")
+    assert "Weekly averages" in orchestrator.report(days, {}, "daily", "sleep last week")
+
+    provider_calls = []
+    monkeypatch.setenv("COACH_EXTERNAL", "true")
+    monkeypatch.setenv("COACH_URL", "https://coach.example/v1")
+    monkeypatch.setenv("COACH_KEY", "test")
+    monkeypatch.setenv("COACH_MODEL", "test-model")
+    monkeypatch.setattr(
+        "coach.httpx.post",
+        lambda *args, **kwargs: provider_calls.append(kwargs["json"]) or type(
+            "Response", (), {
+                "raise_for_status": lambda self: None,
+                "json": lambda self: {"choices": [{"message": {"content": "answer"}}]},
+            }
+        )(),
+    )
+    orchestrator.orchestrate(days, {}, "daily", "What happened with my sleep last week?")
+    assert "What happened with my sleep last week?" in provider_calls[0]["messages"][1]["content"]
+    assert "Weekly averages" in provider_calls[0]["messages"][1]["content"]
+
+
+def test_mcp_validation_is_bounded_and_allowlisted(monkeypatch):
+    with pytest.raises(ValueError, match="ISO format"):
+        mcp_server._date_window("bad", day)
+    with pytest.raises(ValueError, match="on or before"):
+        mcp_server._date_window("2026-03-09", day)
+    with pytest.raises(ValueError, match="31 days"):
+        mcp_server._date_window("2026-01-01", "2026-02-01")
+    with pytest.raises(ValueError, match="IANA"):
+        mcp_server._zone("not/a-zone")
+    with pytest.raises(ValueError, match="limit"):
+        mcp_server._limit(501, mcp_server.MAX_SAMPLE_LIMIT)
+
+    def unexpected_connect():
+        raise AssertionError("Invalid MCP arguments should fail before database access")
+
+    monkeypatch.setattr(db, "engine", type("Engine", (), {"connect": unexpected_connect})())
+    tools = main.mcp_app.tools
+    with pytest.raises(ValueError, match="Unknown metric"):
+        tools["get_metric_samples"]("private_table", day, day)
+    with pytest.raises(ValueError, match="Unknown log kind"):
+        tools["get_logged_entries"]("custom", day, day)
+
+
+def test_mcp_tools_are_read_only_and_mounted_with_lifespan(client):
+    metric_id = uuid4()
+    with db.engine.begin() as conn:
+        conn.execute(db.samples.insert().values(
+            metric="hrv",
+            uuid=metric_id,
+            start=datetime.fromisoformat("2026-03-08T12:00:00+00:00"),
+            end=datetime.fromisoformat("2026-03-08T12:00:00+00:00"),
+            source="test",
+            unit="ms",
+            value=72.0,
+        ))
+        conn.execute(db.logs.insert().values(
+            kind="nutrition", date=day, data={"name": "Lunch", "calories": 500}
+        ))
+        conn.execute(db.goals.insert().values(id=1, data={"protein": 120}))
+
+    with db.engine.connect() as conn:
+        before = {
+            "samples": conn.scalar(select(func.count()).select_from(db.samples)),
+            "logs": conn.scalar(select(func.count()).select_from(db.logs)),
+            "goals": conn.scalar(select(func.count()).select_from(db.goals)),
+        }
+    tools = main.mcp_app.tools
+    samples = tools["get_metric_samples"]("hrv", day, day, "UTC", 10)
+    logs = tools["get_logged_entries"]("nutrition", day, day, 10)
+    assert samples[0]["value"] == 72.0
+    assert logs[0]["data"]["name"] == "Lunch"
+    assert tools["get_goals"]() == {"protein": 120}
+    with db.engine.connect() as conn:
+        after = {
+            "samples": conn.scalar(select(func.count()).select_from(db.samples)),
+            "logs": conn.scalar(select(func.count()).select_from(db.logs)),
+            "goals": conn.scalar(select(func.count()).select_from(db.goals)),
+        }
+    assert after == before
+
+    unauthorized = client.get("http://test/mcp", headers={"Authorization": ""})
+    assert unauthorized.status_code == 401
+    authorized = client.get("http://test/mcp")
+    assert authorized.status_code == 400
+
+
+def test_sync_retry_overlap_and_invalidation(client):
+    assert daily(client)["steps"] is None
+    rows = [
+        sample(source, metric="steps", unit="count", value=n)
+        for source, n in [("Zepp", 100), ("Phone", 80)]
+    ]
+    for _ in range(2):
+        assert sync(client, "steps", rows).json()["upserted"] == 2
+    assert daily(client)["steps"] == 100
+    rows[0]["value"] = 200
+    sync(client, "steps", rows)
+    assert daily(client)["steps"] == 200
+    for _ in range(2):
+        sync(client, "steps", [], [rows[0]["uuid"]])
+        assert daily(client)["steps"] == 80
+
+
+def test_sleep_dst(client):
+    rows = [
+        sample(metric="sleep", unit="min", stage=stage)
+        for stage in ("inBed", "asleep", "deep")
+    ]
+    sync(client, "sleep", rows)
+    assert daily(client)["sleep"] == 180
+    assert daily(client)["stages"]["deep"] == 180
+
+
+def test_sleep_prefers_one_zepp_source(client):
+    zepp = sample("Zepp Cloud", metric="sleep", unit="min", stage="deep")
+    health = sample("com.huami.watch", metric="sleep", unit="min", stage="deep")
+    health["end"] = day + "T06:00:00-04:00"
+    sync(client, "sleep", [zepp, health])
+    result = daily(client)
+    assert result["sleep"] == result["stages"]["deep"]
+    assert result["sleep"] == 180
+
+
+def test_physiology_returns_timestamped_samples(client):
+    row = sample("com.huami.watch", metric="hrv", unit="ms", value=71.5)
+    sync(client, "hrv", [row])
+    response = client.get(
+        "charts/physiology",
+        params={"fromDate": day, "toDate": day, "timeZone": "America/New_York"},
+    )
+    assert response.status_code == 200, response.text
+    assert len(response.json()) == 1
+    assert response.json()[0]["metric"] == "hrv"
+    assert response.json()[0]["value"] == 71.5
+
+
+def test_logs(client):
+    assert daily(client)["volume"] is None
+    for key, body in {
+        "nutrition": {
+            "name": "Dinner",
+            "calories": 700,
+            "protein": 40,
+            "carbs": 80,
+            "fat": 20,
+        },
+        "weights": {"weight": 70},
+        "workouts": {
+            "name": "Lower",
+            "exercises": [{"name": "Squat", "sets": [{"reps": 5, "weight": 60}]}],
+        },
+    }.items():
+        result = client.post(key, json={"date": day, **body})
+        assert result.status_code == 200
+        assert client.get(key).json() == [result.json()]
+    data = daily(client)
+    assert (data["weight"], data["volume"], data["protein"]) == (70, 300, 40)
+    assert len(client.get("trends?days=30").json()) == 30
+    assert client.put("goals", json={"protein": 150}).status_code == 200
+    assert client.get("goals").json()["protein"] == 150
+    assert (
+        "No records" in client.post("reports", json={"period": "weekly"}).json()["text"]
+    )
+    assert "HRV" in client.post("chat", json={"message": "sleep"}).json()["text"]
+
+
+def test_nutrition_search_uses_indian_content_before_providers(client, monkeypatch):
+    with db.engine.begin() as conn:
+        conn.execute(db.nutrition_content.insert().values({
+            "Dish Name": "Test masala dal",
+            "Calories (kcal)": 120,
+            "Carbohydrates (g)": 18,
+            "Protein (g)": 7,
+            "Fats (g)": 2,
+            "Free Sugar (g)": 0,
+            "Fibre (g)": 5,
+            "Sodium (mg)": 200,
+            "Calcium (mg)": 30,
+            "Iron (mg)": 1.2,
+            "Vitamin C (mg)": 2,
+            "Folate (µg)": 20,
+        }))
+
+    def unexpected(*args):
+        raise AssertionError("Provider should not be called for a local match")
+
+    monkeypatch.setattr(main.nutrition_service, "search_usda", unexpected)
+    monkeypatch.setattr(main.nutrition_service, "search_open_food_facts", unexpected)
+    response = client.get("nutrition/search", params={"q": "masala dal"})
+    assert response.status_code == 200, response.text
+    assert response.json()[0]["provider"] == "indb"
+    assert response.json()[0]["nutrients"]["proteinG"] == 7
+
+
+def test_nutrition_provider_results_are_cached(client, monkeypatch):
+    calls = []
+
+    def provider(query):
+        calls.append(query)
+        return [{
+            "provider": "open_food_facts",
+            "sourceId": "12345",
+            "name": "Example oat drink",
+            "brand": "Example",
+            "basis": "per_100g",
+            "servingG": 200,
+            "nutrients": {"caloriesKcal": 45, "proteinG": 1, "carbsG": 7, "fatG": 1, "fiberG": 0.5, "micronutrients": {}},
+            "data": {},
+        }]
+
+    monkeypatch.delenv("USDA_FDC_API_KEY", raising=False)
+    monkeypatch.setattr(main.nutrition_service, "search_open_food_facts", provider)
+    first = client.get("nutrition/search", params={"q": "example oat drink"})
+    second = client.get("nutrition/search", params={"q": "example oat drink"})
+    assert first.status_code == second.status_code == 200
+    assert first.json()[0]["id"] == second.json()[0]["id"]
+    assert len(calls) == 1
+    with db.engine.connect() as conn:
+        assert conn.scalar(text("select count(*) from nutrition_food")) == 1
+
+
+def test_meal_macros_are_calculated_from_per_100g_ingredients(client):
+    response = client.post("nutrition", json={
+        "date": day,
+        "name": "Oats and milk",
+        "mealType": "breakfast",
+        "ingredients": [{
+            "name": "Oats",
+            "quantity": 50,
+            "preparation": "cooked",
+            "source": "usda",
+            "sourceId": "fdc-oats",
+            "nutrientsPer100g": {
+                "caloriesKcal": 380,
+                "proteinG": 13,
+                "carbsG": 68,
+                "fatG": 7,
+                "fiberG": 10,
+                "micronutrients": {"ironMg": 4},
+            },
+        }],
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["calories"] == 190
+    assert response.json()["protein"] == 6.5
+    assert response.json()["carbs"] == 34
+    assert response.json()["micronutrients"] == {"ironMg": 2}
+    assert daily(client)["fiber"] == 5
+    assert daily(client)["micronutrients"] == {"ironMg": 2}
+
+
+def test_custom_nutrition_food_is_saved_and_searchable(client):
+    created = client.post("nutrition/foods", json={
+        "name": "Homemade paneer",
+        "nutrientsPer100g": {
+            "caloriesKcal": 265,
+            "proteinG": 18,
+            "carbsG": 2,
+            "fatG": 20,
+            "fiberG": 0,
+        },
+    })
+    assert created.status_code == 200, created.text
+    results = client.get("nutrition/search", params={"q": "homemade paneer"})
+    assert results.status_code == 200, results.text
+    assert results.json()[0]["provider"] == "custom"
+    assert results.json()[0]["nutrients"]["proteinG"] == 18
+
+
+def test_activity_specific_workout_data_and_legacy_strength(client):
+    strength = client.post("workouts", json={
+        "date": day,
+        "name": "Push day",
+        "activityType": "strength",
+        "split": "3 Days Split",
+        "workoutDay": "Push",
+        "muscleGroups": ["Chest", "Triceps", "Abs"],
+        "exercises": [{"name": "Bench press", "sets": [{"reps": 5, "weight": 60, "setType": "warm_up"}]}],
+    })
+    assert strength.status_code == 200, strength.text
+    assert strength.json()["muscleGroups"] == ["Chest", "Triceps", "Abs"]
+    assert strength.json()["exercises"][0]["sets"][0]["setType"] == "warm_up"
+
+    run = client.post("workouts", json={
+        "date": day,
+        "name": "Easy run",
+        "activityType": "running",
+        "activityData": {"runType": "Outdoor", "distanceKm": 5.2, "durationMin": 31},
+    })
+    assert run.status_code == 200, run.text
+    assert run.json()["activityData"]["distanceKm"] == 5.2
+    assert client.get("workouts").json()[0]["activityType"] == "running"
+
+    assert client.post("workouts", json={"date": day, "name": "Bad", "activityType": "yoga"}).status_code == 422
+
+
+def test_workout_sources_merge_and_retries_are_idempotent(client):
+    manual = {
+        "date": day,
+        "name": "Running #1",
+        "source": "fitnessbridge",
+        "sourceId": "manual-session-1",
+        "activityType": "running",
+        "activityData": {"distanceKm": 5.2},
+    }
+    first = client.post("workouts", json=manual)
+    assert first.status_code == 200, first.text
+
+    zepp = {
+        "date": day,
+        "name": "Outdoor Run",
+        "source": "zepp",
+        "sourceId": "zepp-activity-42",
+        "activityType": "running",
+        "activityData": {"durationMin": 31, "averageHeartRate": 144},
+    }
+    merged = client.post("workouts", json=zepp)
+    assert merged.status_code == 200, merged.text
+    assert merged.json()["id"] == first.json()["id"]
+    assert merged.json()["sources"] == ["fitnessbridge", "zepp"]
+    assert merged.json()["name"] == "Running #1"
+    assert merged.json()["activityData"] == {
+        "distanceKm": 5.2,
+        "durationMin": 31,
+        "averageHeartRate": 144,
+    }
+
+    retried = client.post("workouts", json=zepp)
+    assert retried.status_code == 200, retried.text
+    items = client.get("workouts", params={"date": day}).json()
+    assert len(items) == 1
+    assert items[0]["id"] == first.json()["id"]
+    assert len(items[0]["sourceRecords"]) == 2
+
+
+def test_workout_sources_do_not_guess_between_multiple_same_day_sessions(client):
+    for ident in ("manual-1", "manual-2"):
+        result = client.post("workouts", json={
+            "date": day,
+            "name": ident,
+            "source": "fitnessbridge",
+            "sourceId": ident,
+            "activityType": "running",
+        })
+        assert result.status_code == 200, result.text
+    imported = client.post("workouts", json={
+        "date": day,
+        "name": "Zepp run",
+        "source": "zepp",
+        "sourceId": "zepp-ambiguous",
+        "activityType": "running",
+    })
+    assert imported.status_code == 200, imported.text
+    assert len(client.get("workouts", params={"date": day}).json()) == 3
+
+
+def test_workouts_can_be_manually_merged_and_deleted(client):
+    first = client.post("workouts", json={
+        "date": day,
+        "name": "Strength #1",
+        "sourceId": "manual-strength-1",
+        "activityType": "strength",
+        "exercises": [{"name": "Bench press", "sets": [{"reps": 8, "weight": 50}]}],
+    }).json()
+    second = client.post("workouts", json={
+        "date": day,
+        "name": "Strength #2",
+        "sourceId": "manual-strength-2",
+        "activityType": "strength",
+        "exercises": [{"name": "Squat", "sets": [{"reps": 5, "weight": 80}]}],
+    }).json()
+
+    merged = client.post("workouts/merge", json={"ids": [first["id"], second["id"]]})
+    assert merged.status_code == 200, merged.text
+    assert [exercise["name"] for exercise in merged.json()["exercises"]] == ["Bench press", "Squat"]
+    assert len(client.get("workouts", params={"date": day}).json()) == 1
+
+    other_type = client.post("workouts", json={
+        "date": day,
+        "name": "Run #1",
+        "activityType": "running",
+    }).json()
+    mixed = client.post("workouts/merge", json={"ids": [merged.json()["id"], other_type["id"]]})
+    assert mixed.status_code == 422
+
+    deleted = client.delete(f"workouts/{merged.json()['id']}")
+    assert deleted.status_code == 200, deleted.text
+    assert [row["id"] for row in client.get("workouts", params={"date": day}).json()] == [other_type["id"]]
+
+
+def test_zepp_replay(client, monkeypatch):
+    from zepp_export.client import ZeppClient
+
+    monkeypatch.setenv("ZEPP_TOKEN", "test")
+    monkeypatch.setenv("ZEPP_USER_ID", "test")
+    totals = iter([10, 20, None])
+    monkeypatch.setattr(
+        ZeppClient,
+        "get_steps",
+        lambda self, date: (
+            {"date": date, "total_steps": n} if (n := next(totals)) is not None else {}
+        ),
+    )
+    for expected in (10, 20, 20):
+        assert client.post("zepp/sync", params={"date": day}).status_code == 200
+        assert client.get("daily", params={"date": day}).json()["steps"] == expected
+
+
+def test_zepp_chart_range(client):
+    with db.engine.begin() as conn:
+        conn.execute(db.logs.insert().values(
+            kind="zepp_stress", date=day,
+            data={"avg_stress": 42, "readings": [{"time": 1770000000000, "value": 42}]},
+        ))
+        conn.execute(db.logs.insert().values(
+            kind="zepp_training_load", date=day,
+            data={"atl": 18, "ctl": 25, "tsb": 7},
+        ))
+    response = client.get("zepp/charts", params={"fromDate": day, "toDate": day})
+    assert response.status_code == 200
+    assert [row["kind"] for row in response.json()] == ["zepp_stress", "zepp_training_load"]
+    assert client.get("zepp/charts", params={"fromDate": day, "toDate": "2028-04-01"}).status_code == 422

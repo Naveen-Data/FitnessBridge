@@ -1,0 +1,24 @@
+[project]
+name = "fitnessbridge"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn",
+    "sqlalchemy>=2.0",
+    "psycopg[binary]",
+    "alembic",
+    "python-dotenv",
+    "httpx",
+    "zepp-export",
+    "mcp>=2,<3",
+]
+
+[dependency-groups]
+dev = ["pytest", "ruff"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.uv.sources]
+zepp-export = { git = "https://github.com/EvanCooke/zepp-export.git", rev = "42e54db39074a92f289d83d28fef0cad9c468a3e" }

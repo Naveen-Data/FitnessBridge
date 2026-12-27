@@ -1,0 +1,10 @@
+FROM python:3.13-slim
+COPY --from=ghcr.io/astral-sh/uv:0.12.0 /uv /usr/local/bin/uv
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev && useradd --create-home coach
+COPY *.py alembic.ini ./
+COPY migrations migrations
+ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1
+USER coach
+CMD ["sh","-c","alembic upgrade head && exec uvicorn main:app --host 0.0.0.0 --port 8000 --no-access-log"]

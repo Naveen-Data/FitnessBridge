@@ -1,0 +1,33 @@
+services:
+  db:
+    restart: unless-stopped
+  api:
+    image: ${FITNESS_IMAGE:-fitnessbridge-api:local}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    environment:
+      MCP_ALLOWED_HOSTS: ${FITNESS_HOST:?set FITNESS_HOST}
+      ZEPP_TOKEN: ${ZEPP_TOKEN:-}
+      ZEPP_USER_ID: ${ZEPP_USER_ID:-}
+      ZEPP_BASE_URL: ${ZEPP_BASE_URL:-https://api-mifit-us2.zepp.com}
+      USDA_FDC_API_KEY: ${USDA_FDC_API_KEY:-}
+      OPENFOODFACTS_CONTACT_EMAIL: ${OPENFOODFACTS_CONTACT_EMAIL:-}
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - api
+    command: ["caddy", "reverse-proxy", "--from", "${FITNESS_HOST:?set FITNESS_HOST}", "--to", "api:8000"]
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - certificates:/data
+      - proxy-config:/config
+volumes:
+  certificates:
+  proxy-config:
