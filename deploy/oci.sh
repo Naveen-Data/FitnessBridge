@@ -36,7 +36,18 @@ mv -f "$tmp_env" "$env_file"
 trap - EXIT
 compose=(docker compose --project-name fitnessbridge --env-file "$env_file"
   -f compose.oci.yaml)
-"${compose[@]}" up -d --no-build --wait --wait-timeout 120
+if ! "${compose[@]}" up -d --no-build --wait --wait-timeout 120; then
+  "${compose[@]}" logs --tail 60 api 2>&1 | python3 -c '
+import os, sys, urllib.parse
+data = sys.stdin.read()
+password = urllib.parse.urlsplit(os.environ["DATABASE_URL"]).password
+for value in (os.environ["DATABASE_URL"], password, urllib.parse.unquote(password), os.environ["API_TOKEN"]):
+    if value:
+        data = data.replace(value, "***")
+print(data)
+'
+  exit 1
+fi
 url="https://$FITNESS_HOST"
 curl -fsS --retry 12 --retry-all-errors --retry-delay 5 --max-time 10 "$url/health"
 [[ $(curl -sS -o /dev/null -w '%{http_code}' "$url/api/v1/goals") == 401 ]]
