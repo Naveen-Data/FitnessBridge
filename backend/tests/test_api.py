@@ -884,8 +884,8 @@ def test_weight_carries_forward_and_sets_the_intake(client):
     assert [day["weight"] for day in days] == [80] * 7
     client.put("goals", json={"goalType": "lose_weight", "targetWeight": 70, "heightCm": 180})
     goal = client.get("goals").json()
-    # 80 kg: 1920 resting + 768 assumed activity - 500, protein for the 70 kg aimed at.
-    assert (goal["calories"], goal["protein"], goal["currentWeight"]) == (2190, 140, 80)
+    # 80 kg: 1920 resting + 384 light activity - 500 is below resting, so resting. Protein is for 70 kg.
+    assert (goal["calories"], goal["protein"], goal["currentWeight"]) == (1920, 140, 80)
     assert client.get("trends", params={"days": 7, "date": "2026-04-20"}).json()[0]["bmi"] == 24.7
 
 
@@ -893,7 +893,28 @@ def test_age_and_sex_refine_the_intake(client):
     client.post("weights", json={"date": "2026-04-01", "weight": 80, "requestId": "w"})
     body = {"goalType": "lose_weight", "heightCm": 180, "age": 30, "sex": "male"}
     assert client.put("goals", json=body).status_code == 200
-    # Resting 1780, plus 40% for activity, less 500.
-    assert client.get("goals").json()["calories"] == 1990
+    # Resting 1780 is the floor.
+    assert client.get("goals").json()["calories"] == 1780
     client.put("goals", json={**body, "sex": "female"})
-    assert client.get("goals").json()["calories"] == 1760
+    assert client.get("goals").json()["calories"] == 1610
+
+
+def test_a_workout_raises_only_its_own_day(client):
+    client.post("weights", json={"date": "2026-04-01", "weight": 80, "requestId": "w"})
+    workout = {"name": "Strength", "duration": 144, "exercises": [], "activityData": {"calories": 1178}}
+    with db.engine.begin() as conn:
+        # The 20th is a long walk without a workout; the 21st has the same session twice.
+        for day, burned in (("2026-04-19", 1400), ("2026-04-20", 700), ("2026-04-21", 1100)):
+            conn.execute(db.logs.insert().values(kind="zepp_steps", date=day, data={"steps": 5000, "calories": burned}))
+        for day in ("2026-04-19", "2026-04-21", "2026-04-21"):
+            conn.execute(db.logs.insert().values(kind="workouts", date=day, data={**workout, "date": day}))
+
+    def intakes():
+        days = client.get("trends", params={"days": 7, "date": "2026-04-21"}).json()
+        return [day["targets"] and day["targets"]["calories"] for day in days[-4:]]
+
+    assert intakes() == [None] * 4
+    client.put("goals", json={"goalType": "build_muscle", "heightCm": 180, "age": 30, "sex": "male"})
+    # 1.2 x 1780 + 250, plus 1178 less the 178 resting kcal of those 144 minutes, at most the day's total.
+    assert intakes() == [2390, 3390, 2390, 3490]
+    assert client.get("goals").json()["calories"] == 2390

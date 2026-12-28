@@ -119,6 +119,10 @@ def today(date: Date | None = None, timeZone: s.Zone = "UTC", conn=connection):
     return daily(conn, date or datetime.now(tz).date(), tz)
 
 
+def _stored_goals(conn):
+    return conn.scalar(select(db.goals.c.data)) or s.Goals().model_dump()
+
+
 @api.get("/trends")
 def trends(
     days: int = 7, date: Date | None = None, timeZone: s.Zone = "UTC", conn=connection
@@ -126,7 +130,7 @@ def trends(
     if days not in (7, 30):
         raise HTTPException(422, "Choose 7 or 30 days")
     tz = ZoneInfo(timeZone)
-    return history(conn, date or datetime.now(tz).date(), tz, days)
+    return intake.per_day(conn, history(conn, date or datetime.now(tz).date(), tz, days), _stored_goals(conn))
 
 
 def save(conn, kind, item):
@@ -365,7 +369,7 @@ def delete_workout(workout_id: int, conn=connection):
 
 @api.get("/goals")
 def targets(conn=connection):
-    return intake.apply(conn, conn.scalar(select(db.goals.c.data)) or s.Goals().model_dump())
+    return intake.apply(conn, _stored_goals(conn))
 
 
 @api.put("/goals")
@@ -386,6 +390,7 @@ def coach_data(timeZone, period, message=""):
         db.lock(conn)
         data = history(conn, datetime.now(tz).date(), tz, 14)
         goals = targets(conn)
+        goals |= intake.per_day(conn, data[-1:], _stored_goals(conn))[0]["targets"] or {}
     return orchestrate(data, goals, period, message)
 
 
