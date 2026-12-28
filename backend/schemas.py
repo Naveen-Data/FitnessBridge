@@ -217,6 +217,8 @@ class Goals(Model):
     targetWeight: Mass | None = None
     heightCm: Annotated[float, Field(ge=80, le=250)] | None = None
     goalType: Literal["lose_weight", "maintain", "build_muscle", "gain_weight"] | None = None
+    age: Annotated[int, Field(ge=13, le=120)] | None = None
+    sex: Literal["male", "female"] | None = None
 
 
 class Report(Model):

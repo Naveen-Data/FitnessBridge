@@ -19,6 +19,7 @@ import db
 import mcp_server
 import nutrition as nutrition_service
 import schemas as s
+import targets as intake
 import zepp_status
 from analytics import bounds, daily, history, sleep_bounds, sleep_by_day
 from orchestrator import orchestrate
@@ -364,7 +365,7 @@ def delete_workout(workout_id: int, conn=connection):
 
 @api.get("/goals")
 def targets(conn=connection):
-    return conn.scalar(select(db.goals.c.data)) or s.Goals().model_dump()
+    return intake.apply(conn, conn.scalar(select(db.goals.c.data)) or s.Goals().model_dump())
 
 
 @api.put("/goals")
