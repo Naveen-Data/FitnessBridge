@@ -513,6 +513,23 @@ def test_zepp_replay(client, monkeypatch):
         assert client.get("daily", params={"date": day}).json()["steps"] == expected
 
 
+def test_zepp_sleep_stop_minute_is_inclusive(client, monkeypatch):
+    from zepp_export.client import ZeppClient
+
+    monkeypatch.setenv("ZEPP_TOKEN", "test")
+    monkeypatch.setenv("ZEPP_USER_ID", "test")
+    monkeypatch.setattr(ZeppClient, "get_heart_rate", lambda self, date: [])
+    stages = [(1500, 1559, "light"), (1560, 1560, "deep"), (1561, 1569, "awake"), (1570, 1579, "rem")]
+    monkeypatch.setattr(ZeppClient, "get_sleep", lambda self, date: {
+        "start": day + "T01:00:00+00:00",
+        "end": day + "T02:20:00+00:00",
+        "fetched_from": day,
+        "stages": [{"start_minute": a, "end_minute": b, "stage": c} for a, b, c in stages],
+    })
+    assert client.post("zepp/recovery", params={"date": day}).status_code == 200
+    assert client.get("daily", params={"date": day}).json()["sleep"] == 71
+
+
 def test_zepp_chart_range(client):
     with db.engine.begin() as conn:
         conn.execute(db.logs.insert().values(
