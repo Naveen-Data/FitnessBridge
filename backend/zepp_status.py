@@ -35,6 +35,7 @@ def summary(conn):
     failed = [value for value in read(conn).values() if value.get("error")]
     first = min(failed, key=lambda value: value["since"]) if failed else None
     return {
+        "routes": True,  # this server accepts GPS routes on workouts
         "ok": not failed,
         "message": first["error"] if first else None,
         "since": first["since"] if first else None,
