@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from coach import answer, keywords, report
+from coach import answer, as_text, caption, keywords, review
 
 
 @dataclass(frozen=True)
@@ -8,9 +8,6 @@ class SpecialistAgent:
     name: str
     topic: str
     instructions: str
-
-    def run(self, days: list[dict], goals: dict, period: str) -> str:
-        return report(days, goals, period, topic=self.topic)
 
 
 SPECIALISTS = (
@@ -49,19 +46,21 @@ def selected_agents(message: str) -> list[SpecialistAgent]:
 
 def orchestrate(
     days: list[dict], goals: dict, period: str, message: str = ""
-) -> dict[str, str]:
+) -> dict:
     agents = selected_agents(message)
     effective_period = (
         "weekly" if period == "weekly" or "week" in message.lower() else period
     )
-    facts = [
-        f"{agent.name} specialist facts:\n{agent.run(days, goals, effective_period)}"
-        for agent in agents
-    ]
-    summary = "\n\n".join(facts)
+    found = review(days, goals, effective_period, [agent.topic for agent in agents])
+    summary = as_text(found, effective_period)
     instructions = (
         "Answer briefly using only the supplied FitnessBridge facts. Never diagnose "
         "or prescribe. Wearable data is approximate. Mention missing data.\n"
         + "\n".join(f"{agent.name}: {agent.instructions}" for agent in agents)
     )
-    return answer(summary, system_prompt=instructions, question=message)
+    return {
+        **answer(summary, system_prompt=instructions, question=message),
+        "caption": caption(effective_period),
+        "weekly": effective_period == "weekly",
+        "sections": found,
+    }
