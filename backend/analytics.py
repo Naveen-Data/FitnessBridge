@@ -8,6 +8,11 @@ import zepp_status
 from db import goals, logs, samples, summaries
 
 
+def hours(minutes):
+    whole = int(minutes + 0.5)  # halves go up, as in the app
+    return f"{whole // 60}h {whole % 60}m"
+
+
 def bounds(day, tz):
     start = datetime.combine(day, time.min, tz)
     return start.astimezone(UTC), (start + timedelta(days=1)).astimezone(UTC)
@@ -130,7 +135,7 @@ def daily(conn, day, tz):
             summaries.c.date == day, summaries.c.zone == tz.key
         )
     )
-    if cached and cached.pop("_sleepWindow", None) == "18-v2":
+    if cached and cached.pop("_sleepWindow", None) == "18-v3":
         return cached
     if cached:
         conn.execute(summaries.delete().where(summaries.c.date == day, summaries.c.zone == tz.key))
@@ -180,10 +185,10 @@ def daily(conn, day, tz):
     height = goal_data.get("heightCm")
     data["bmi"] = round(data["weight"] / (height / 100) ** 2, 1) if data.get("weight") and height else None
     facts = [
-        f"{data[key]:g} {label}"
+        f"{hours(data[key]) if key == 'sleep' else format(data[key], 'g')} {label}"
         for key, label in (
             ("steps", "steps"),
-            ("sleep", "min asleep"),
+            ("sleep", "asleep"),
             ("calories", "kcal logged"),
             ("volume", "kg lifted"),
         )
@@ -192,7 +197,7 @@ def daily(conn, day, tz):
     data["summary"] = (
         " · ".join(facts) or "Sync activity or log a meal or workout for a daily recap."
     )
-    conn.execute(summaries.insert().values(date=day, zone=tz.key, data={**data, "_sleepWindow": "18-v2"}))
+    conn.execute(summaries.insert().values(date=day, zone=tz.key, data={**data, "_sleepWindow": "18-v3"}))
     return data
 
 

@@ -99,15 +99,15 @@ def test_coach_specialists_route_domains_and_keep_one_answer_call(monkeypatch):
         or {"text": summary},
     )
     result = orchestrator.orchestrate([], {}, "daily", "sleep and protein")
-    assert result["text"].count("specialist facts:") == 2
+    assert [section["title"] for section in result["sections"]] == ["Recovery", "Nutrition"]
     assert len(calls) == 1
     assert calls[0][2] == "sleep and protein"
 
 
 def test_coach_week_intent_and_question_reach_provider(monkeypatch):
     days = [{"sleep": 10}, {"sleep": 20}]
-    assert "15 min asleep" in orchestrator.SPECIALISTS[0].run(days, {}, "daily")
-    assert "Weekly averages" in orchestrator.report(days, {}, "daily", "sleep last week")
+    assert "Sleep: 0h 20m" in orchestrator.orchestrate(days, {}, "daily", "sleep")["text"]
+    assert "Sleep: 0h 15m" in orchestrator.orchestrate(days, {}, "daily", "sleep last week")["text"]
 
     provider_calls = []
     monkeypatch.setenv("COACH_EXTERNAL", "true")
@@ -123,9 +123,27 @@ def test_coach_week_intent_and_question_reach_provider(monkeypatch):
             }
         )(),
     )
-    orchestrator.orchestrate(days, {}, "daily", "What happened with my sleep last week?")
+    result = orchestrator.orchestrate(days, {}, "daily", "What happened with my sleep last week?")
+    assert result["advice"] == "answer"
     assert "What happened with my sleep last week?" in provider_calls[0]["messages"][1]["content"]
-    assert "Weekly averages" in provider_calls[0]["messages"][1]["content"]
+    assert "Daily averages" in provider_calls[0]["messages"][1]["content"]
+
+
+def test_weekly_review_uses_each_days_target_and_compares_weeks():
+    def one(sleep, calories=None, target=None):
+        return {"sleep": sleep, "calories": calories, "targets": target and {"calories": target}}
+
+    days = [one(445)] * 7 + [one(410)] * 5 + [one(410, 2000, 2000), one(None, 2400, 3000)]
+    recovery, nutrition = orchestrator.review(days, {}, "weekly", ["recovery", "nutrition"])
+    assert recovery["rows"] == [{"key": "sleep", "label": "Sleep", "value": "6h 50m", "days": 6, "change": "↓ 35m"}]
+    assert recovery["note"] == "No records for HRV, resting heart rate."
+    assert nutrition["rows"] == [
+        {"key": "calories", "label": "Calories", "value": "2,200 kcal", "days": 2, "goal": "2,500 kcal", "share": 0.88}
+    ]
+    assert orchestrator.review([one(90.5, 76.5)], {}, "daily", ["recovery"])[0]["rows"][0]["value"] == "1h 31m"
+    # A day in progress is not held against full days.
+    today = orchestrator.review([one(445, 2500)] * 8, {}, "daily", ["nutrition"])[0]["rows"][0]
+    assert "change" not in today
 
 
 def test_mcp_validation_is_bounded_and_allowlisted(monkeypatch):

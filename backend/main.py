@@ -388,9 +388,8 @@ def coach_data(timeZone, period, message=""):
     tz = ZoneInfo(timeZone)
     with db.engine.begin() as conn:
         db.lock(conn)
-        data = history(conn, datetime.now(tz).date(), tz, 14)
+        data = intake.per_day(conn, history(conn, datetime.now(tz).date(), tz, 14), _stored_goals(conn))
         goals = targets(conn)
-        goals |= intake.per_day(conn, data[-1:], _stored_goals(conn))[0]["targets"] or {}
     return orchestrate(data, goals, period, message)
 
 

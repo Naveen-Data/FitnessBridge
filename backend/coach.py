@@ -3,25 +3,30 @@ from statistics import mean
 
 import httpx
 
+from analytics import hours
+
+# Metric, label, unit.
 sections = {
     "recovery": (
-        ("sleep", "min asleep"),
-        ("hrv", "ms HRV"),
-        ("restingHeartRate", "bpm resting"),
+        ("sleep", "Sleep", ""),
+        ("hrv", "HRV", "ms"),
+        ("restingHeartRate", "Resting heart rate", "bpm"),
     ),
     "nutrition": (
-        ("calories", "kcal logged"),
-        ("protein", "g protein"),
-        ("carbs", "g carbs"),
-        ("fat", "g fat"),
+        ("calories", "Calories", "kcal"),
+        ("protein", "Protein", "g"),
+        ("carbs", "Carbs", "g"),
+        ("fat", "Fat", "g"),
     ),
     "training": (
-        ("steps", "steps"),
-        ("activeCalories", "estimated active kcal"),
-        ("volume", "kg lifted"),
+        ("steps", "Steps", ""),
+        ("activeCalories", "Active calories", "kcal"),
+        ("volume", "Weight lifted", "kg"),
     ),
-    "weight": (("weight", "kg body weight"),),
+    "weight": (("weight", "Body weight", "kg"),),
 }
+# These grow through the day, so a day in progress is not compared with full ones.
+GROWING = {"calories", "protein", "carbs", "fat", "steps", "activeCalories", "volume"}
 keywords = {
     "nutrition": (
         "meal",
@@ -48,58 +53,74 @@ keywords = {
 }
 
 
-def report(days, goals, period, message="", topic=None):
-    prompt = message.lower()
-    window = 7 if period == "weekly" or "week" in prompt else 1
-    topics = [topic] if topic in sections else [
-        key for key, words in keywords.items() if any(w in prompt for w in words)
-    ] or list(sections)
-    lines = [
-        "Weekly averages per recorded day" if window == 7 else "Today’s recorded values"
-    ]
-    missing = []
-    for selected_topic in topics:
-        facts = []
-        for key, label in sections[selected_topic]:
-            values = [r[key] for r in days[-window:] if r[key] is not None]
-            baseline = [
-                r[key] for r in days[-window - 7 : -window] if r[key] is not None
-            ]
-            if not values:
-                missing.append(label)
+def amount(key, value, unit=""):
+    if key == "sleep":
+        return hours(value)
+    number = f"{value:,.1f}".removesuffix(".0") if key == "weight" else f"{int(value + 0.5):,}"  # halves go up, as in the app
+    return f"{number} {unit}".strip()
+
+
+def review(days, goals, period, topics):
+    """One section per topic, with every number ready to show."""
+    weekly = period == "weekly"
+    window = 7 if weekly else 1
+    current, before = days[-window:], days[-window - 7 : -window]
+    result = []
+    for topic in topics:
+        rows, missing = [], []
+        for key, label, unit in sections[topic]:
+            recorded = [day for day in current if day.get(key) is not None]
+            if not recorded:
+                missing.append(label if label == "HRV" else label.lower())
                 continue
-            current = mean(values)
-            info = f"{round(current, 1):g} {label}"
-            if window == 7:
-                info += f" ({len(values)}/7 days)"
-            if len(baseline) >= 4 and (window == 1 or len(values) >= 4):
-                info += f", previous baseline {round(mean(baseline), 1):g}"
-            else:
-                info += ", insufficient baseline"
-            if goals.get(key):
-                info += f", goal {goals[key]:g}"
-            facts.append(info)
-        if facts:
-            lines.append(". ".join(facts) + ".")
-            if selected_topic == "training":
-                lines.append(
-                    "Compare the same lifts before adding load. Progress only if form and recovery feel good."
-                )
-            elif selected_topic == "nutrition":
-                lines.append(
-                    "Check for unlogged meals before adjusting your lean-bulk intake."
-                )
-            elif selected_topic == "weight":
-                lines.append("Use weekly weight averages to assess your lean bulk.")
-            else:
-                lines.append(
-                    "Check how you feel before using recovery estimates to plan intensity."
-                )
-    if missing:
-        lines.append("No records for " + ", ".join(missing) + ".")
-    if len(lines) == 2 and missing:
-        lines.append("Sync or log data before drawing conclusions.")
-    return "\n".join(lines)
+            value = mean(day[key] for day in recorded)
+            row = {"key": key, "label": label, "value": amount(key, value, unit), "days": len(recorded)}
+            earlier = [day[key] for day in before if day.get(key) is not None]
+            if len(earlier) >= 4 and (len(recorded) >= 4 if weekly else key not in GROWING):
+                change = value - mean(earlier)
+                size = amount(key, abs(change), unit)
+                row["change"] = "same" if size == amount(key, 0, unit) else ("↑ " if change > 0 else "↓ ") + size.removeprefix("0h ")
+            # Each day has its own target, so the average is held against the same days.
+            wanted = [(day.get("targets") or goals).get(key) for day in recorded]
+            if all(wanted):
+                row |= {"goal": amount(key, mean(wanted), unit), "share": round(value / mean(wanted), 3)}
+            rows.append(row)
+        section = {"title": topic.capitalize(), "rows": rows, "days": max((row["days"] for row in rows), default=0)}
+        notes = []
+        if missing:
+            notes.append("No records for " + ", ".join(missing) + ".")
+        if topic == "nutrition" and weekly and 0 < section["days"] < 5:
+            notes.append("Log more days for a truer average.")
+        if notes:
+            section["note"] = " ".join(notes)
+        result.append(section)
+    return result
+
+
+def caption(period):
+    if period == "weekly":
+        return "Daily averages for the last 7 days. Arrows compare with the 7 days before."
+    return "Today so far. Arrows compare with your average for the last 7 days."
+
+
+def as_text(found, period):
+    """The same review as plain lines, for the AI coach and older apps."""
+    blocks = [caption(period)]
+    for section in found:
+        lines = [section["title"] + (f" ({section['days']} of 7 days)" if period == "weekly" and section["days"] else "")]
+        for row in section["rows"]:
+            line = f"{row['label']}: {row['value']}"
+            if "goal" in row:
+                line += f" of {row['goal']}"
+            if "change" in row:
+                line += f" ({row['change']})"
+            if period == "weekly" and row["days"] != section["days"]:
+                line += f", {row['days']} of 7 days"
+            lines.append(line)
+        if "note" in section:
+            lines.append(section["note"])
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
 
 
 def answer(summary, system_prompt=None, question=""):
@@ -132,7 +153,8 @@ def answer(summary, system_prompt=None, question=""):
         response.raise_for_status()
         content = response.json()["choices"][0]["message"]["content"]
         if isinstance(content, str) and content.strip():
-            return {"text": content}
+            return {"text": content, "advice": content}
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
         pass
-    return {"text": "External coach unavailable. Local analysis follows.\n" + summary}
+    notice = "External coach unavailable."
+    return {"text": notice + "\n\n" + summary, "advice": notice}
