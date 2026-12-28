@@ -159,7 +159,7 @@ def search_open_food_facts(query):
             "provider": "open_food_facts",
             "sourceId": source_id,
             "name": name,
-            "brand": product.get("brands"),
+            "brand": _brand(product.get("brands")),
             "basis": "per_100g",
             "servingG": _number(product.get("serving_quantity")),
             "nutrients": profile,
@@ -168,13 +168,22 @@ def search_open_food_facts(query):
     return results
 
 
+def _brand(value):
+    """Open Food Facts sends brands as a list; earlier rows saved it as "{a,b}"."""
+    if not value:
+        return None
+    if isinstance(value, str):
+        value = value.strip("{}").replace('"', "").split(",")
+    return ", ".join(re.sub(r"^[a-z]{2}:", "", str(part).strip()) for part in value)[:240] or None
+
+
 def _serialize(row):
     return {
         "id": row.id,
         "provider": row.provider,
         "sourceId": row.source_id,
         "name": row.name,
-        "brand": row.brand,
+        "brand": _brand(row.brand),
         "basis": row.basis,
         "servingG": row.serving_g,
         "nutrients": row.nutrients,
