@@ -289,17 +289,16 @@ def import_recovery(day: date, timezone: str = "UTC"):
         db.upsert_samples(conn, heart_rows)
         if sleep_rows:
             sleep_rows = list({row["start"]: row for row in sleep_rows}.values())
-            # Remove only stale Zepp rows whose actual UUID belongs to the
-            # requested wake session. The 6 PM window also contains the prior
-            # night's sessions, which must remain intact.
-            session_ids = [row["uuid"] for row in sleep_rows]
+            # A revised night moves stage boundaries, so replace every Zepp row around
+            # this session. The margin covers an earlier wake; nothing ending before onset is
+            # touched, so a nap just before bed survives.
+            margin = timedelta(hours=1)
             conn.execute(
                 db.samples.delete().where(
                     db.samples.c.metric == "sleep",
                     db.samples.c.source == "Zepp Cloud",
-                    db.samples.c.start >= sleep_start,
-                    db.samples.c.start < sleep_end,
-                    db.samples.c.uuid.in_(session_ids),
+                    db.samples.c.start < wake + margin,
+                    db.samples.c.end > onset,
                 )
             )
             db.upsert_samples(conn, sleep_rows)

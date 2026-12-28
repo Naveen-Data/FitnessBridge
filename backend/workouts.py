@@ -29,7 +29,7 @@ def _combine_workout_records(records):
         next((row for row in records if row.get("exercises")), None),
     )
     combined["exercises"] = exercise_record.get("exercises", []) if exercise_record else []
-    for field in ("duration", "split", "workoutDay", "muscleGroups", "notes"):
+    for field in ("startedAt", "duration", "split", "workoutDay", "muscleGroups", "notes"):
         if combined.get(field) in (None, "", []):
             combined[field] = next(
                 (row.get(field) for row in records if row.get(field) not in (None, "", [])),
@@ -90,6 +90,10 @@ def save_workout(conn, item):
                 continue
         if item.source not in existing_sources:
             candidates.append((row, records))
+
+    # Manual entries have no start time: with several synced sessions, take the longest.
+    if len(candidates) > 1 and item.source == "fitnessbridge" and not item.startedAt:
+        candidates = [max(candidates, key=lambda found: found[0].data.get("duration") or 0)]
 
     if len(candidates) == 1:
         row, records = candidates[0]

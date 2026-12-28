@@ -156,10 +156,12 @@ def daily(conn, day, tz):
     volume = []
     for item in items:
         if item.kind == "zepp_steps":
-            data["steps"] = item.data["steps"]
-            data["stepsSource"] = "zepp"
-            if item.data.get("calories") is not None:
-                data["activeCalories"] = item.data["calories"]
+            # A zero usually means the band has not synced: keep other sources.
+            if item.data["steps"] or data["steps"] is None:
+                data["steps"] = item.data["steps"]
+                data["stepsSource"] = "zepp"
+            if item.data.get("calories") or data["activeCalories"] is None:
+                data["activeCalories"] = item.data.get("calories")
         if item.kind == "weights":
             data["weight"] = item.data["weight"]
         if item.kind == "workouts":

@@ -380,6 +380,31 @@ def chat(item: s.Chat):
     return coach_data(item.timeZone, "daily", item.message)
 
 
+def _same_session(start, end, other_start, other_end):
+    shared = min(end, other_end) - max(start, other_start)
+    # Half of the longer one, so a short session never hides a long one.
+    return shared > max(end - start, other_end - other_start) / 2
+
+
+def _absorb_apple_copies(items, apple):
+    # A hand-logged workout has no start time, so it takes the longest Apple
+    # session of the same day and type instead of showing beside it.
+    for item in list(items):
+        if item.get("startedAt") or set(item.get("sources") or [item.get("source", "fitnessbridge")]) != {"fitnessbridge"}:
+            continue
+        matches = [
+            found for found in apple
+            if found[0] == item.get("activityType", "strength") and found[1]["date"] == item["date"]
+        ]
+        if not matches:
+            continue
+        best = max(matches, key=lambda found: found[1]["duration"])
+        apple.remove(best)
+        items.remove(best[1])
+        item["sources"] = ["fitnessbridge", "apple_health"]
+        item["duration"] = item.get("duration") or best[1]["duration"]
+
+
 @api.get("/{kind}")
 def entries(
     kind: Literal["nutrition", "workouts", "weights"],
@@ -405,12 +430,17 @@ def entries(
             query = query.where(db.samples.c.start >= start, db.samples.c.start < end)
         known_ids = set()
         sessions = {}
+        zepp_spans = []
+        apple = []
         if kind == "workouts":
             for item in items:
                 for record in item.get("sourceRecords") or [item]:
                     if record.get("source") == "apple_health" and record.get("sourceId"):
                         known_ids.add(record["sourceId"].lower())
-                    if record.get("startedAt"):
+                    if record.get("source") == "zepp" and record.get("startedAt"):
+                        began = datetime.fromisoformat(record["startedAt"])
+                        zepp_spans.append((began, began + timedelta(minutes=record.get("duration") or 0)))
+                    elif record.get("startedAt"):
                         key = (item["date"], record.get("activityType", "strength"))
                         sessions.setdefault(key, []).append(
                             (datetime.fromisoformat(record["startedAt"]), None, None)
@@ -425,6 +455,9 @@ def entries(
                 if activity == "strength training":
                     activity = "strength"
                 if data["id"] in known_ids or any(str(uid) in known_ids for uid in r.aliases):
+                    continue
+                # Zepp and Apple name sports differently, so match them on time alone.
+                if any(_same_session(r.start, r.end, began, ended) for began, ended in zepp_spans):
                     continue
                 candidates = sessions.setdefault((data["date"], activity), [])
                 if activity and any(
@@ -442,9 +475,12 @@ def entries(
                     sources=["apple_health"],
                     editable=False,
                 )
+                apple.append((activity, data))
             else:
                 data["weight"] = r.value
             items.append(data)
+        if kind == "workouts":
+            _absorb_apple_copies(items, apple)
     return sorted(items, key=lambda r: r["date"], reverse=True)
 
 
