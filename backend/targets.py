@@ -17,9 +17,15 @@ PLANS = {
 }
 
 
-def calculate(weight, goal_type, active=None, target_weight=None):
-    # ponytail: 24 kcal per kg stands in for resting energy, as age and sex are not asked for.
-    resting = 24 * weight
+def resting_energy(weight, height=None, age=None, sex=None):
+    """Mifflin-St Jeor; a flat 24 kcal per kg until height, age and sex are all known."""
+    if not (height and age and sex):
+        return 24 * weight
+    return 10 * weight + 6.25 * height - 5 * age + (5 if sex == "male" else -161)
+
+
+def calculate(weight, goal_type, active=None, target_weight=None, height=None, age=None, sex=None):
+    resting = resting_energy(weight, height, age, sex)
     maintenance = resting + (active if active is not None else 0.4 * resting)
     change, protein_per_kg = PLANS[goal_type]
     calories = round(max(resting, maintenance + change) / 10) * 10
@@ -40,5 +46,6 @@ def apply(conn, stored, today=None):
     rows = conn.scalars(select(logs.c.data).where(
         logs.c.kind == "zepp_steps", logs.c.date < today, logs.c.date >= today - timedelta(days=14)))
     burned = [row["calories"] for row in rows if row.get("calories")]
-    intake = calculate(weight, stored["goalType"], mean(burned) if burned else None, stored.get("targetWeight"))
+    intake = calculate(weight, stored["goalType"], mean(burned) if burned else None, stored.get("targetWeight"),
+                       stored.get("heightCm"), stored.get("age"), stored.get("sex"))
     return {**stored, **intake, "currentWeight": weight}

@@ -887,3 +887,13 @@ def test_weight_carries_forward_and_sets_the_intake(client):
     # 80 kg: 1920 resting + 768 assumed activity - 500, protein for the 70 kg aimed at.
     assert (goal["calories"], goal["protein"], goal["currentWeight"]) == (2190, 140, 80)
     assert client.get("trends", params={"days": 7, "date": "2026-04-20"}).json()[0]["bmi"] == 24.7
+
+
+def test_age_and_sex_refine_the_intake(client):
+    client.post("weights", json={"date": "2026-04-01", "weight": 80, "requestId": "w"})
+    body = {"goalType": "lose_weight", "heightCm": 180, "age": 30, "sex": "male"}
+    assert client.put("goals", json=body).status_code == 200
+    # Resting 1780, plus 40% for activity, less 500.
+    assert client.get("goals").json()["calories"] == 1990
+    client.put("goals", json={**body, "sex": "female"})
+    assert client.get("goals").json()["calories"] == 1760
