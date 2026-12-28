@@ -19,6 +19,7 @@ import db
 import mcp_server
 import nutrition as nutrition_service
 import schemas as s
+import zepp_status
 from analytics import bounds, daily, history, sleep_bounds, sleep_by_day
 from orchestrator import orchestrate
 from workouts import _combine_workout_records, _workout_sources, save_workout
@@ -292,8 +293,9 @@ def merge_workouts(item: s.WorkoutMerge, conn=connection):
     dates = {row.date for row in rows}
     if len(dates) != 1:
         raise HTTPException(422, "Workouts must be from the same date")
-    activity_types = {row.data.get("activityType", "strength") for row in rows}
-    if len(activity_types) != 1:
+    # Zepp's unnamed sport arrives as "custom", so it can join any one activity.
+    activity_types = {row.data.get("activityType", "strength") for row in rows} - {"custom"}
+    if len(activity_types) > 1:
         raise HTTPException(422, "Workouts must have the same activity type")
 
     source_records = [
@@ -437,10 +439,11 @@ def entries(
                 for record in item.get("sourceRecords") or [item]:
                     if record.get("source") == "apple_health" and record.get("sourceId"):
                         known_ids.add(record["sourceId"].lower())
-                    if record.get("source") == "zepp" and record.get("startedAt"):
+                    timed = record.get("startedAt") and record.get("duration")
+                    if record.get("source") == "zepp" and record.get("startedAt") or timed and record.get("source") == "fitnessbridge":
                         began = datetime.fromisoformat(record["startedAt"])
                         zepp_spans.append((began, began + timedelta(minutes=record.get("duration") or 0)))
-                    elif record.get("startedAt"):
+                    if record.get("startedAt") and record.get("source") != "zepp":
                         key = (item["date"], record.get("activityType", "strength"))
                         sessions.setdefault(key, []).append(
                             (datetime.fromisoformat(record["startedAt"]), None, None)
@@ -482,6 +485,11 @@ def entries(
         if kind == "workouts":
             _absorb_apple_copies(items, apple)
     return sorted(items, key=lambda r: r["date"], reverse=True)
+
+
+@api.get("/zepp/status")
+def zepp_health(conn=connection):
+    return zepp_status.summary(conn)
 
 
 @api.post("/zepp/sync")
