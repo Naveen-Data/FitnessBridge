@@ -192,7 +192,10 @@ def test_barcode_finds_own_food_then_open_food_facts(client, monkeypatch):
     assert len(asked) == 1
     assert client.get("nutrition/barcode/0012345678905").json() == {"sourceId": "barcode:12345678905", "food": None}
     body = {"name": "Oat bar", "brand": "Local", "nutrientsPer100g": {"caloriesKcal": 400}, "servingG": 40}
+    client.post("nutrition/foods", json=body)
     client.post("nutrition/foods", json={**body, "barcode": "0012345678905"})
+    with db.engine.connect() as conn:  # the copy without a barcode is replaced
+        assert conn.scalar(select(func.count()).where(db.nutrition_food.c.name == "Oat bar")) == 1
     client.post("nutrition/foods", json={**body, "name": "My noodles", "barcode": "8901058000290"})
     # The same packet read without its leading zeros, and the user's own values before the public ones.
     assert client.get("nutrition/barcode/12345678905").json()["food"]["name"] == "Oat bar"
@@ -206,13 +209,16 @@ def test_label_photo_gives_values_to_check(client, monkeypatch):
     label = {
         "readable": True, "name": "Oat bar", "brand": "Local", "per": "100", "servingG": 40,
         "calories": 400, "protein": 10, "carbs": 60, "fat": 13, "fiber": None,
+        "barcode": "3 017620 422003",
     }
     sent = fake_ai(monkeypatch, said(json.dumps(label)))
     found = client.post("nutrition/label", json=photo).json()
     assert (found["name"], found["per"], found["servingG"], found["warnings"]) == ("Oat bar", "100", 40, [])
+    assert found["barcode"] == "3017620422003"
     assert sent[0]["input"][0]["content"][0]["image_url"] == photo["photos"][0]
-    fake_ai(monkeypatch, said(json.dumps({**label, "calories": 1670})))
-    assert "397 kcal" in client.post("nutrition/label", json=photo).json()["warnings"][0]
+    fake_ai(monkeypatch, said(json.dumps({**label, "calories": 1670, "barcode": "3017620422008"})))
+    doubtful = client.post("nutrition/label", json=photo).json()
+    assert "397 kcal" in doubtful["warnings"][0] and doubtful["barcode"] is None
     fake_ai(monkeypatch, said(json.dumps({**label, "readable": False})))
     failed = client.post("nutrition/label", json=photo)
     assert failed.status_code == 502 and "try again" in failed.json()["detail"]
