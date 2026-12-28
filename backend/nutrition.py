@@ -296,7 +296,7 @@ def save_custom(conn, item):
         "name": item.name,
         "brand": item.brand,
         "basis": "per_100g",
-        "servingG": 100,
+        "servingG": item.servingG or 100,
         "nutrients": item.nutrientsPer100g.model_dump(mode="json"),
         "data": {},
     })

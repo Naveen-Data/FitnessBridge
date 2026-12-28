@@ -861,3 +861,12 @@ def test_one_sided_sets_count_both_sides(client):
         {"name": "Bulgarian split squat", "sets": [{"reps": 10, "repsRight": 8, "weight": 20}]}]}
     assert client.post("workouts", json=body).status_code == 200
     assert client.get("daily", params={"date": "2026-04-02"}).json()["volume"] == 360
+
+
+def test_meal_keeps_the_portion_size(client):
+    body = {"date": "2026-04-03", "name": "Roti", "requestId": "portion", "ingredients": [{
+        "name": "Roti", "quantity": 80, "preparation": "as entered", "servingG": 40, "servingName": "roti",
+        "nutrientsPer100g": {"caloriesKcal": 300}}]}
+    assert client.post("nutrition", json=body).status_code == 200
+    saved = client.get("nutrition", params={"date": "2026-04-03"}).json()[0]
+    assert (saved["calories"], saved["ingredients"][0]["servingName"]) == (240, "roti")
