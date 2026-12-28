@@ -1,7 +1,7 @@
-"""Daily intake worked out from body weight, recent activity and the goal."""
+"""Daily intake worked out from body weight, the goal and the day's workouts."""
 
-from datetime import date, timedelta
-from statistics import mean
+from collections import defaultdict
+from datetime import date
 
 from sqlalchemy import select
 
@@ -24,9 +24,10 @@ def resting_energy(weight, height=None, age=None, sex=None):
     return 10 * weight + 6.25 * height - 5 * age + (5 if sex == "male" else -161)
 
 
-def calculate(weight, goal_type, active=None, target_weight=None, height=None, age=None, sex=None):
+def calculate(weight, goal_type, burned=0, target_weight=None, height=None, age=None, sex=None):
+    """One day's intake: resting energy, everyday movement, what workouts burned, and the goal."""
     resting = resting_energy(weight, height, age, sex)
-    maintenance = resting + (active if active is not None else 0.4 * resting)
+    maintenance = 1.2 * resting + burned
     change, protein_per_kg = PLANS[goal_type]
     calories = round(max(resting, maintenance + change) / 10) * 10
     # While losing, protein follows the weight being aimed for when that is lower.
@@ -37,15 +38,40 @@ def calculate(weight, goal_type, active=None, target_weight=None, height=None, a
             "carbs": max(0, round((calories - protein * 4 - fat * 9) / 4))}
 
 
-def apply(conn, stored, today=None):
-    """Stored goals with the intake filled in, once a goal type and a weight are known."""
+def _intake(stored, weight, burned=0):
+    return calculate(weight, stored["goalType"], burned, stored.get("targetWeight"),
+                     stored.get("heightCm"), stored.get("age"), stored.get("sex"))
+
+
+def apply(conn, stored):
+    """Stored goals with the base intake filled in, once a goal type and a weight are known."""
     weight = latest_weight(conn)
     if stored.get("goalType") not in PLANS or not weight:
         return {**stored, "currentWeight": weight}
-    today = today or date.today()
-    rows = conn.scalars(select(logs.c.data).where(
-        logs.c.kind == "zepp_steps", logs.c.date < today, logs.c.date >= today - timedelta(days=14)))
-    burned = [row["calories"] for row in rows if row.get("calories")]
-    intake = calculate(weight, stored["goalType"], mean(burned) if burned else None, stored.get("targetWeight"),
-                       stored.get("heightCm"), stored.get("age"), stored.get("sex"))
-    return {**stored, **intake, "currentWeight": weight}
+    return {**stored, **_intake(stored, weight), "currentWeight": weight}
+
+
+def per_day(conn, days, stored):
+    """Give each day the base intake plus what its workouts burned. Worked out on reading, never cached."""
+    known = stored.get("goalType") in PLANS
+    trained = defaultdict(list)
+    if known and days:
+        for row in conn.execute(select(logs.c.date, logs.c.data).where(
+            logs.c.kind == "workouts",
+            logs.c.date.between(date.fromisoformat(days[0]["date"]), date.fromisoformat(days[-1]["date"])))):
+            trained[row.date.isoformat()].append(row.data)
+    for day in days:
+        day["targets"] = None
+        if not known or not day.get("weight"):
+            continue
+        per_minute = resting_energy(day["weight"], stored.get("heightCm"), stored.get("age"), stored.get("sex")) / 1440
+        # A workout's calories include resting energy, which the base already has.
+        burned = sum(
+            max(0, float((item.get("activityData") or {}).get("calories") or 0) - per_minute * (item.get("duration") or 0))
+            for item in trained[day["date"]]
+        )
+        # The band's total for the day is the ceiling, so two records of one session cannot count twice.
+        if day.get("activeCalories") is not None:
+            burned = min(burned, day["activeCalories"])
+        day["targets"] = _intake(stored, day["weight"], burned)
+    return days
