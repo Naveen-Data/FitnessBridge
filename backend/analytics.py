@@ -85,7 +85,8 @@ def aggregate(rows, start, end, day=None, tz=None):
             def source_rank(source, metric=key, counts=source_counts):
                 lowered = source.lower()
                 preferred = "helio" in lowered if metric == "heartRate" else "health" in lowered or "apple" in lowered
-                return (not preferred, -counts[source], source.lower())
+                zepp_hrv = metric == "hrv" and source == "Zepp Cloud"
+                return (not zepp_hrv, not preferred, -counts[source], source.lower())
             selected_source = min(source_counts, key=source_rank)
             points = [point for point in points if point.source == selected_source]
         if key == "hrv" and points:
@@ -157,6 +158,8 @@ def daily(conn, day, tz):
         if item.kind == "zepp_steps":
             data["steps"] = item.data["steps"]
             data["stepsSource"] = "zepp"
+            if item.data.get("calories") is not None:
+                data["activeCalories"] = item.data["calories"]
         if item.kind == "weights":
             data["weight"] = item.data["weight"]
         if item.kind == "workouts":
