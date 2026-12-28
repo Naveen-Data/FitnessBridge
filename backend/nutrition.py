@@ -305,9 +305,14 @@ def search(query):
 
 
 def save_custom(conn, item):
-    source_id = _barcode_id(item.barcode) if item.barcode else sha256(
+    source_id = sha256(
         f"{item.name.casefold()}|{(item.brand or '').casefold()}".encode()
     ).hexdigest()
+    if item.barcode:
+        # The same food saved earlier without its barcode; meals keep their own copy of the values.
+        table = db.nutrition_food
+        conn.execute(table.delete().where(table.c.provider == "custom", table.c.source_id == source_id))
+        source_id = _barcode_id(item.barcode)
     return _cache(conn, {
         "provider": "custom",
         "sourceId": source_id,
@@ -368,10 +373,20 @@ LABEL_FIELDS = {
     "carbs": _nullable("number", "Total carbohydrate in g"),
     "fat": _nullable("number", "Total fat in g"),
     "fiber": _nullable("number", "Dietary fibre in g"),
+    "barcode": _nullable("string", "Digits printed under the striped barcode, without spaces. Not a batch or licence number"),
 }
 LABEL_SCHEMA = {
     "type": "object", "properties": LABEL_FIELDS, "required": list(LABEL_FIELDS), "additionalProperties": False,
 }
+
+
+def _valid_barcode(text):
+    """The barcode when its check digit is right, so a misread one is never saved."""
+    code = re.sub(r"\D", "", str(text or ""))
+    if len(code) not in (8, 12, 13, 14):
+        return None
+    total = sum(int(digit) * (3 if index % 2 else 1) for index, digit in enumerate(reversed(code)))
+    return None if total % 10 else code
 
 
 def read_label(photos):
@@ -400,5 +415,5 @@ def read_label(photos):
             warnings.append(f"Protein, carbs and fat add up to about {round(kcal)} kcal, not {round(main[0])}. Check the numbers.")
     return {
         "name": str(found.get("name") or "")[:120], "brand": str(found.get("brand") or "")[:240] or None,
-        "per": per, **values, "warnings": warnings,
+        "per": per, **values, "barcode": _valid_barcode(found.get("barcode")), "warnings": warnings,
     }
