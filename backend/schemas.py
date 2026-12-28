@@ -9,6 +9,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    field_validator,
     model_validator,
 )
 
@@ -180,10 +181,15 @@ class Workout(LogEntry):
         default_factory=dict, max_length=40
     )
     notes: str | None = Field(None, max_length=2000)
-    # GPS track as [latitude, longitude] points.
-    route: list[tuple[Annotated[float, Field(ge=-90, le=90)], Annotated[float, Field(ge=-180, le=180)]]] = Field(
-        default_factory=list, max_length=500
-    )
+    # GPS track: [latitude, longitude] and optionally moving seconds, bpm and metres climbed.
+    route: list[Annotated[list[float], Field(min_length=2, max_length=5)]] = Field(default_factory=list, max_length=500)
+
+    @field_validator("route")
+    @classmethod
+    def validate_route(cls, points):
+        if any(not (-90 <= point[0] <= 90 and -180 <= point[1] <= 180) for point in points):
+            raise ValueError("Route points must be valid coordinates")
+        return points
 
     @model_validator(mode="after")
     def validate_source_id(self):
