@@ -803,3 +803,15 @@ def test_daily_cleanup_merges_certain_duplicates_and_keeps_a_backup(client):
     assert len(late) == 1 and late[0]["exercises"] == sets
     assert client.get("workouts", params={"date": "2026-03-06"}).json() == []
     assert len(client.get("workouts", params={"date": "2026-03-07"}).json()) == 2
+
+
+def test_sessions_that_do_not_overlap_cannot_be_merged(client):
+    def run(request, clock):
+        body = {"date": "2026-03-09", "name": "Run", "activityType": "running", "requestId": request,
+                "startedAt": f"2026-03-09T{clock}:00+00:00", "duration": 1}
+        return client.post("workouts", json=body).json()["id"]
+
+    ids = [run("first", "09:04"), run("second", "09:33")]
+    response = client.post("workouts/merge", json={"ids": ids})
+    assert response.status_code == 422 and "separate sessions" in response.json()["detail"]
+    assert len(client.get("workouts", params={"date": "2026-03-09"}).json()) == 2
