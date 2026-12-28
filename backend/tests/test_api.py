@@ -715,3 +715,91 @@ def test_zepp_chart_range(client):
     assert response.status_code == 200
     assert [row["kind"] for row in response.json()] == ["zepp_stress", "zepp_training_load"]
     assert client.get("zepp/charts", params={"fromDate": day, "toDate": "2028-04-01"}).status_code == 422
+
+
+def test_split_zepp_detections_join_one_logged_workout_with_step_figures(client):
+    import zepp_sync
+
+    day = date(2026, 3, 2)
+
+    def detected(minute, minutes, calories):
+        started = datetime.fromisoformat(f"2026-03-02T12:{minute:02}:00+00:00")
+        session = {"trackid": str(int(started.timestamp())), "run_time": str(minutes * 60), "calorie": str(calories), "type": 1}
+        with db.engine.begin() as conn:
+            zepp_sync._import_workouts(conn, [session], day, day)
+
+    detected(0, 10, 80)
+    detected(20, 10, 90)
+    body = {"date": "2026-03-02", "name": "Run", "activityType": "running", "requestId": "split",
+            "startedAt": "2026-03-02T12:00:00+00:00", "duration": 40}
+    assert client.post("workouts", json=body).status_code == 200
+    detected(32, 6, 30)  # a later detection joins too
+
+    # 12:00 UTC is minute 1050 in India.
+    stage = {"start_minute": 1050, "end_minute": 1089, "steps": 4000, "distance_meters": 3000}
+    with db.engine.begin() as conn:
+        noon = datetime.fromisoformat("2026-03-02T12:05:00+00:00")
+        db.upsert_samples(conn, [{"metric": "heartRate", "uuid": uuid4(), "source": "Zepp Cloud",
+                                  "unit": "bpm", "value": 130, "start": noon, "end": noon}])
+        zepp_sync._add_workout_readings(conn, day, [stage])
+    # Only partly inside the session, and still the same workout.
+    detected(38, 20, 10)
+    workouts = client.get("workouts", params={"date": "2026-03-02"}).json()
+    assert len(workouts) == 1
+    assert workouts[0]["activityData"] == {
+        "calories": 210, "steps": 4000, "stepDistanceKm": 3.0, "bandAverageHeartRate": 130, "bandMaxHeartRate": 130,
+    }
+
+
+def test_band_detected_workout_can_be_classified_with_exercises(client):
+    import zepp_sync
+
+    started = datetime.fromisoformat("2026-03-03T12:00:00+00:00")
+    session = {"trackid": str(int(started.timestamp())), "run_time": "2400", "calorie": "250", "type": 999}
+    with db.engine.begin() as conn:
+        zepp_sync._import_workouts(conn, [session], date(2026, 3, 3), date(2026, 3, 3))
+    found = client.get("workouts", params={"date": "2026-03-03"}).json()[0]
+    assert found["activityType"] == "custom" and found["editable"]
+
+    body = {"date": "2026-03-03", "name": "Push day", "activityType": "strength", "source": "fitnessbridge",
+            "sourceId": found["sourceId"], "startedAt": found["startedAt"], "duration": found["duration"],
+            "exercises": [{"name": "Bench press", "sets": [{"weight": 60, "reps": 8, "setType": "warm_up"}]}]}
+    with db.engine.begin() as conn:
+        zepp_sync._add_workout_readings(conn, date(2026, 3, 3), [
+            {"start_minute": 1050, "end_minute": 1089, "steps": 500, "distance_meters": 300}])
+    saved = client.put(f"workouts/{found['id']}", json=body).json()
+    assert saved["activityData"]["steps"] == 500
+    with db.engine.begin() as conn:
+        zepp_sync._import_workouts(conn, [session], date(2026, 3, 3), date(2026, 3, 3))
+    workouts = client.get("workouts", params={"date": "2026-03-03"}).json()
+    assert len(workouts) == 1
+    saved = workouts[0]
+    assert (saved["name"], saved["activityType"], saved["activityData"]["calories"]) == ("Push day", "strength", 250)
+    assert saved["exercises"][0]["sets"][0]["setType"] == "warm_up"
+
+
+def test_daily_cleanup_merges_certain_duplicates_and_keeps_a_backup(client):
+    from workouts import remove_duplicates
+
+    def stored(day, source, **extra):
+        data = {"date": day, "name": source, "activityType": "strength", "source": source, "exercises": [], **extra}
+        with db.engine.begin() as conn:
+            conn.execute(db.logs.insert().values(kind="workouts", date=date.fromisoformat(day), data=data))
+
+    sets = [{"name": "Squat", "sets": [{"weight": 80, "reps": 5}]}]
+    other_sets = [{"name": "Row", "sets": [{"weight": 40, "reps": 8}]}]
+    # One late session, logged before midnight and detected after it.
+    stored("2026-03-05", "fitnessbridge", startedAt="2026-03-05T18:00:00+00:00", duration=60, exercises=sets)
+    stored("2026-03-06", "zepp", startedAt="2026-03-05T18:35:00+00:00", duration=20)
+    # Saved twice without a time, and a second, different session that day.
+    stored("2026-03-07", "fitnessbridge", exercises=sets)
+    stored("2026-03-07", "fitnessbridge", exercises=sets)
+    stored("2026-03-07", "fitnessbridge", exercises=other_sets)
+    with db.engine.begin() as conn:
+        assert remove_duplicates(conn) == 2
+        assert remove_duplicates(conn) == 0
+        assert len(conn.execute(db.logs.select().where(db.logs.c.kind == "workout_backup")).all()) == 2
+    late = client.get("workouts", params={"date": "2026-03-05"}).json()
+    assert len(late) == 1 and late[0]["exercises"] == sets
+    assert client.get("workouts", params={"date": "2026-03-06"}).json() == []
+    assert len(client.get("workouts", params={"date": "2026-03-07"}).json()) == 2

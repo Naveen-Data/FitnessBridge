@@ -22,7 +22,12 @@ import schemas as s
 import zepp_status
 from analytics import bounds, daily, history, sleep_bounds, sleep_by_day
 from orchestrator import orchestrate
-from workouts import _combine_workout_records, _workout_sources, save_workout
+from workouts import (
+    _combine_workout_records,
+    _keep_readings,
+    _workout_sources,
+    save_workout,
+)
 
 token = os.environ["API_TOKEN"]
 if len(token) < 32:
@@ -267,6 +272,7 @@ def update_workout(workout_id: int, item: s.Workout, conn=connection):
         data["startedAt"] = data.get("startedAt") or records[manual_index].get("startedAt")
         records[manual_index] = data
     merged = _combine_workout_records(records)
+    _keep_readings(merged, existing.data)
     if existing.data.get("mergedWorkoutIds"):
         merged["mergedWorkoutIds"] = existing.data["mergedWorkoutIds"]
     conn.execute(
