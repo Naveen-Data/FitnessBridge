@@ -876,3 +876,14 @@ def test_food_brand_is_text():
     assert nutrition._brand(["xx:Chef Kim", "Amul"]) == "Chef Kim, Amul"
     assert nutrition._brand('{"xx:Chef Kim"}') == "Chef Kim"
     assert nutrition._brand(None) is None
+
+
+def test_weight_carries_forward_and_sets_the_intake(client):
+    assert client.post("weights", json={"date": "2026-04-01", "weight": 80, "requestId": "w"}).status_code == 200
+    days = client.get("trends", params={"days": 7, "date": "2026-04-20"}).json()
+    assert [day["weight"] for day in days] == [80] * 7
+    client.put("goals", json={"goalType": "lose_weight", "targetWeight": 70, "heightCm": 180})
+    goal = client.get("goals").json()
+    # 80 kg: 1920 resting + 768 assumed activity - 500, protein for the 70 kg aimed at.
+    assert (goal["calories"], goal["protein"], goal["currentWeight"]) == (2190, 140, 80)
+    assert client.get("trends", params={"days": 7, "date": "2026-04-20"}).json()[0]["bmi"] == 24.7

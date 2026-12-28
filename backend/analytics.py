@@ -196,5 +196,28 @@ def daily(conn, day, tz):
     return data
 
 
+def latest_weight(conn, before=None):
+    """The last weight logged or synced, optionally only from before a day and its start time."""
+    query = select(logs.c.data).where(logs.c.kind == "weights")
+    synced = select(samples.c.value).where(samples.c.metric == "weight")
+    if before:
+        query = query.where(logs.c.date < before[0])
+        synced = synced.where(samples.c.start < before[1])
+    logged = conn.scalar(query.order_by(logs.c.date.desc(), logs.c.id.desc()).limit(1))
+    if logged:
+        return logged["weight"]
+    return conn.scalar(synced.order_by(samples.c.start.desc()).limit(1))
+
+
 def history(conn, day, tz, days):
-    return [daily(conn, day - timedelta(days=i), tz) for i in reversed(range(days))]
+    result = [daily(conn, day - timedelta(days=i), tz) for i in reversed(range(days))]
+    # Body weight holds until it is measured again. Done here, not in the cached day.
+    first = day - timedelta(days=days - 1)
+    weight = latest_weight(conn, (first, bounds(first, tz)[0]))
+    height = (conn.scalar(select(goals.c.data).where(goals.c.id == 1)) or {}).get("heightCm")
+    for item in result:
+        if item.get("weight") is None:
+            item["weight"] = weight
+            item["bmi"] = round(weight / (height / 100) ** 2, 1) if weight and height else None
+        weight = item["weight"]
+    return result
