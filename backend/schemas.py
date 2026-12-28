@@ -98,6 +98,9 @@ class Ingredient(Model):
     source: Literal["indb", "usda", "open_food_facts", "custom"] = "custom"
     sourceId: Annotated[str, Field(min_length=1, max_length=180)] | None = None
     nutrientsPer100g: "NutritionProfile | None" = None
+    # The user's usual portion, such as one roti of 40 g.
+    servingG: Annotated[float, Field(gt=0, le=100000)] | None = None
+    servingName: Annotated[str, Field(min_length=1, max_length=40)] | None = None
 
 
 class NutritionProfile(Model):
@@ -113,6 +116,7 @@ class CustomNutritionFood(Model):
     name: Name
     brand: Annotated[str, Field(max_length=240)] | None = None
     nutrientsPer100g: NutritionProfile
+    servingG: Annotated[float, Field(gt=0, le=100000)] | None = None
 
     @model_validator(mode="after")
     def validate_nutrients(self):
