@@ -12,8 +12,8 @@ import db
 
 URL = "https://api.openai.com/v1/responses"
 MODEL = "gpt-5.6-luna"
-# OpenAI's free daily allowance for small models on the lowest paid tier, when data sharing is on.
-FREE_TOKENS = 2_500_000
+# The user's own cap, well inside OpenAI's free daily allowance. A question under way may finish past it.
+DAILY_TOKENS = 200_000
 MAX_ROUNDS = 6  # requests per question, so a confused model cannot run up a bill
 BUDGET = 40  # seconds for a whole question, inside the app's own wait
 
@@ -37,7 +37,12 @@ def usage():
     """Tokens this server has used today, as OpenAI counted them."""
     with db.engine.connect() as conn:
         row = _used(conn)
-    return {"tokens": row.data["tokens"] if row else 0, "limit": FREE_TOKENS}
+    return {"tokens": row.data["tokens"] if row else 0, "limit": DAILY_TOKENS}
+
+
+def _check_limit():
+    if usage()["tokens"] >= DAILY_TOKENS:
+        raise AIError("Today's AI limit is reached. It starts over at midnight UTC.")
 
 
 def _count(reply):
@@ -99,6 +104,7 @@ def _text(reply):
 
 def ask(instructions, messages, tools=None):
     """Answer the last message, letting the model call `tools`: name -> (schema, function)."""
+    _check_limit()
     items = list(messages)
     declared = [schema for schema, _ in (tools or {}).values()]
     deadline = time.monotonic() + BUDGET
@@ -127,6 +133,7 @@ def ask(instructions, messages, tools=None):
 
 def read_images(instructions, images, name, schema):
     """What the pictures show, as an object of the given JSON schema."""
+    _check_limit()
     reply = _post({
         "instructions": instructions,
         "input": [{"role": "user", "content": [

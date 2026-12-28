@@ -142,7 +142,11 @@ def test_coach_looks_up_data_and_remembers_the_conversation(client, monkeypatch)
     sessions = json.loads(sent[1]["input"][-1]["output"])["sessions"]
     assert [item["estimatedOneRepMaxKg"] for item in sessions] == [72, 78]
     # Both requests count towards the day's allowance.
-    assert client.get("ai/usage").json() == {"tokens": 2000, "limit": 2_500_000}
+    assert client.get("ai/usage").json() == {"tokens": 2000, "limit": 200_000}
+    # At the limit nothing more is sent, and the plain review answers instead.
+    monkeypatch.setattr("ai.DAILY_TOKENS", 2000)
+    reply = client.post("chat", json={"message": "sleep"}).json()
+    assert len(sent) == 2 and "limit" in reply["advice"] and reply["sections"]
     assert sessions[0]["sets"] == "10x40kg warm up, 6x60kg"
 
 
