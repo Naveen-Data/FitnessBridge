@@ -161,9 +161,11 @@ def import_recovery(day: date, timezone: str = "UTC"):
             type(start_minute) is not int
             or type(end_minute) is not int
             or start_minute < 0
-            or end_minute <= start_minute
+            or end_minute < start_minute
         ):
             continue
+        # Zepp's stop minute is inclusive: a 10..12 stage lasts three minutes.
+        end_minute += 1
         if end_minute > 4320:
             continue
         start = origin + timedelta(minutes=start_minute)
