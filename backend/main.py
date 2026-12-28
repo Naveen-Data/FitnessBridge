@@ -25,6 +25,7 @@ from orchestrator import orchestrate
 from workouts import (
     _combine_workout_records,
     _keep_readings,
+    _same_time,
     _workout_sources,
     save_workout,
 )
@@ -303,6 +304,15 @@ def merge_workouts(item: s.WorkoutMerge, conn=connection):
     activity_types = {row.data.get("activityType", "strength") for row in rows} - {"custom"}
     if len(activity_types) > 1:
         raise HTTPException(422, "Workouts must have the same activity type")
+    # Only copies of one session merge. A record without a time cannot be compared.
+    timed = [row.data for row in rows if row.data.get("startedAt") and row.data.get("duration")]
+    group, rest = timed[:1], timed[1:]
+    while rest:
+        found = next((data for data in rest if any(_same_time(data, other) for other in group)), None)
+        if found is None:
+            raise HTTPException(422, "These are separate sessions: their times do not overlap.")
+        group.append(found)
+        rest.remove(found)
 
     source_records = [
         record
