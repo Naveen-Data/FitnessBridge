@@ -117,6 +117,7 @@ class CustomNutritionFood(Model):
     brand: Annotated[str, Field(max_length=240)] | None = None
     nutrientsPer100g: NutritionProfile
     servingG: Annotated[float, Field(gt=0, le=100000)] | None = None
+    barcode: Annotated[str, Field(pattern=r"^\d{8,14}$")] | None = None
 
     @model_validator(mode="after")
     def validate_nutrients(self):
@@ -129,6 +130,13 @@ class CustomNutritionFood(Model):
         )) and not self.nutrientsPer100g.micronutrients:
             raise ValueError("Enter at least one nutrient value")
         return self
+
+
+class Label(Model):
+    # Photos of one packet as data URLs, at most about 3 MB each.
+    photos: list[Annotated[str, Field(pattern=r"^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$", max_length=4_000_000)]] = Field(
+        min_length=1, max_length=3
+    )
 
 
 class LogEntry(Model):
@@ -226,6 +234,12 @@ class Report(Model):
     period: Literal["daily", "weekly"] = "daily"
 
 
+class Turn(Model):
+    question: str = Field(min_length=1, max_length=1000)
+    answer: str = Field(min_length=1, max_length=8000)
+
+
 class Chat(Model):
     timeZone: Zone = "UTC"
     message: str = Field(min_length=1, max_length=1000)
+    history: list[Turn] = Field(default_factory=list, max_length=6)

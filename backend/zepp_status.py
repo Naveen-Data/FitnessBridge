@@ -4,6 +4,7 @@ from functools import wraps
 
 from fastapi import HTTPException
 
+import ai
 import db
 
 # Heart rate, sleep and steps drive the daily figures; a chart-only failure only warns.
@@ -40,6 +41,8 @@ def summary(conn):
         "sides": True,  # and separate right-side reps on a set
         "portions": True,  # and a portion size on a food
         "profile": True,  # and age and sex with the goals
+        "barcodes": True,  # and looks up and saves foods by barcode
+        "ai": ai.enabled(),  # and reads label photos and answers with a conversation
         "ok": not failed,
         "message": first["error"] if first else None,
         "since": first["since"] if first else None,

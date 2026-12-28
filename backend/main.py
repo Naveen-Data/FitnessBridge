@@ -4,17 +4,18 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date as Date
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Path, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
+import ai
 import db
 import mcp_server
 import nutrition as nutrition_service
@@ -22,7 +23,7 @@ import schemas as s
 import targets as intake
 import zepp_status
 from analytics import bounds, daily, history, sleep_bounds, sleep_by_day
-from orchestrator import orchestrate
+from orchestrator import converse, orchestrate, report
 from workouts import (
     _combine_workout_records,
     _keep_readings,
@@ -240,6 +241,19 @@ def nutrition_search(q: str):
     return nutrition_service.search(q)
 
 
+@api.get("/nutrition/barcode/{code}")
+def barcode_food(code: Annotated[str, Path(pattern=r"^\d{8,14}$")]):
+    return nutrition_service.by_barcode(code)
+
+
+@api.post("/nutrition/label")
+def label(item: s.Label):
+    try:
+        return nutrition_service.read_label(item.photos)
+    except ai.AIError as exc:
+        raise HTTPException(502, str(exc)) from None
+
+
 @api.post("/nutrition/foods")
 def custom_nutrition_food(item: s.CustomNutritionFood, conn=connection):
     return nutrition_service.save_custom(conn, item)
@@ -384,23 +398,29 @@ def update(item: s.Goals, conn=connection):
     return data
 
 
-def coach_data(timeZone, period, message=""):
+def coach_data(timeZone):
     tz = ZoneInfo(timeZone)
     with db.engine.begin() as conn:
         db.lock(conn)
         data = intake.per_day(conn, history(conn, datetime.now(tz).date(), tz, 14), _stored_goals(conn))
-        goals = targets(conn)
-    return orchestrate(data, goals, period, message)
+        return data, targets(conn)
 
 
 @api.post("/reports")
 def reports(item: s.Report):
-    return coach_data(item.timeZone, item.period)
+    return report(*coach_data(item.timeZone), item.period)
 
 
 @api.post("/chat")
 def chat(item: s.Chat):
-    return coach_data(item.timeZone, "daily", item.message)
+    notice = None
+    if ai.enabled():
+        try:
+            return converse(item.message, item.history, item.timeZone)
+        except ai.AIError as exc:
+            notice = str(exc)
+    result = orchestrate(*coach_data(item.timeZone), "daily", item.message)
+    return {**result, "advice": notice, "text": f"{notice}\n\n{result['text']}"} if notice else result
 
 
 def _same_session(start, end, other_start, other_end):
