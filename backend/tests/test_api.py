@@ -870,3 +870,9 @@ def test_meal_keeps_the_portion_size(client):
     assert client.post("nutrition", json=body).status_code == 200
     saved = client.get("nutrition", params={"date": "2026-04-03"}).json()[0]
     assert (saved["calories"], saved["ingredients"][0]["servingName"]) == (240, "roti")
+
+
+def test_food_brand_is_text():
+    assert nutrition._brand(["xx:Chef Kim", "Amul"]) == "Chef Kim, Amul"
+    assert nutrition._brand('{"xx:Chef Kim"}') == "Chef Kim"
+    assert nutrition._brand(None) is None
