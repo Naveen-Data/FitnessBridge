@@ -1,8 +1,6 @@
-import os
 from statistics import mean
 
-import httpx
-
+import ai
 from analytics import hours
 
 # Metric, label, unit.
@@ -123,38 +121,16 @@ def as_text(found, period):
     return "\n\n".join(blocks)
 
 
-def answer(summary, system_prompt=None, question=""):
-    if os.getenv("COACH_EXTERNAL") != "true":
-        return {"text": summary}
+def comment(summary):
+    """A short AI remark on a report, or what went wrong. None while AI is off."""
+    if not ai.enabled():
+        return None
     try:
-        url = os.environ["COACH_URL"]
-        if not url.startswith("https://"):
-            raise ValueError()
-        response = httpx.post(
-            url,
-            timeout=12,
-            headers={"Authorization": "Bearer " + os.environ["COACH_KEY"]},
-            json={
-                "model": os.environ["COACH_MODEL"],
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": system_prompt or "Briefly explain these lean-bulk facts and optionally suggest conservative next steps. Use only supplied facts. Never diagnose or prescribe. Wearable data is approximate. Mention missing data.",
-                    },
-                    {
-                        "role": "user",
-                        "content": f"Question: {question}\n\nFitnessBridge facts:\n{summary}"
-                        if question
-                        else summary,
-                    },
-                ],
-            },
+        return ai.ask(
+            "You are the coach in a fitness app. In two or three short sentences, say what stands out in these "
+            "numbers and give one practical suggestion. The numbers are shown below your text, so do not list them. "
+            "Use only what is given. An unlogged day is not a day without food. Do not diagnose. Plain text, no markdown.",
+            [{"role": "user", "content": summary}],
         )
-        response.raise_for_status()
-        content = response.json()["choices"][0]["message"]["content"]
-        if isinstance(content, str) and content.strip():
-            return {"text": content, "advice": content}
-    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
-        pass
-    notice = "External coach unavailable."
-    return {"text": notice + "\n\n" + summary, "advice": notice}
+    except ai.AIError as exc:
+        return str(exc)

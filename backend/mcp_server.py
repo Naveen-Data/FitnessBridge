@@ -9,6 +9,7 @@ from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from sqlalchemy import select
 
+import coach_tools
 import db
 
 METRICS = frozenset(
@@ -163,6 +164,10 @@ def create_mcp_app(api_token: str):
             goals = conn.scalar(select(db.goals.c.data).where(db.goals.c.id == 1))
         return goals or {}
 
+    # The coach's own lookups, in the app's corrected numbers.
+    for function in coach_tools.FUNCTIONS:
+        server.tool()(function)
+
     hosts = [
         value.strip()
         for value in os.getenv(
@@ -192,5 +197,6 @@ def create_mcp_app(api_token: str):
         "get_metric_samples": get_metric_samples,
         "get_logged_entries": get_logged_entries,
         "get_goals": get_goals,
+        **{function.__name__: function for function in coach_tools.FUNCTIONS},
     }
     return app

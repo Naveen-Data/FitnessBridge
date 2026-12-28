@@ -1,8 +1,10 @@
 import importlib.util
+import json
 from datetime import date, datetime
 from pathlib import Path
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select, text
@@ -23,7 +25,7 @@ def client(monkeypatch):
     try:
         db.metadata.create_all(engine)
         monkeypatch.setattr(db, "engine", engine)
-        monkeypatch.setenv("COACH_EXTERNAL", "false")
+        monkeypatch.delenv("COACH_KEY", raising=False)
         with TestClient(
             main.app,
             base_url="http://test/api/v1/",
@@ -75,58 +77,137 @@ def test_auth_and_validation(client):
     assert result.status_code == 422 and bad["uuid"] not in result.text
 
 
-def test_coach_specialists_route_domains_and_keep_one_answer_call(monkeypatch):
-    assert [agent.topic for agent in orchestrator.selected_agents("How was my sleep?")] == [
-        "recovery"
-    ]
-    assert [
-        agent.topic for agent in orchestrator.selected_agents("food and workout")
-    ] == ["nutrition", "training"]
-    assert [agent.topic for agent in orchestrator.selected_agents("How am I doing?")] == [
-        "recovery",
-        "nutrition",
-        "training",
-        "weight",
-    ]
+def test_coach_review_covers_the_topics_asked_about():
+    def titles(message):
+        return [section["title"] for section in orchestrator.orchestrate([], {}, "daily", message)["sections"]]
 
-    calls = []
-    monkeypatch.setattr(
-        orchestrator,
-        "answer",
-        lambda summary, system_prompt=None, question="": calls.append(
-            (summary, system_prompt, question)
-        )
-        or {"text": summary},
-    )
-    result = orchestrator.orchestrate([], {}, "daily", "sleep and protein")
-    assert [section["title"] for section in result["sections"]] == ["Recovery", "Nutrition"]
-    assert len(calls) == 1
-    assert calls[0][2] == "sleep and protein"
-
-
-def test_coach_week_intent_and_question_reach_provider(monkeypatch):
+    assert titles("How was my sleep?") == ["Recovery"]
+    assert titles("food and workout") == ["Nutrition", "Training"]
+    assert titles("How am I doing?") == ["Recovery", "Nutrition", "Training", "Weight"]
     days = [{"sleep": 10}, {"sleep": 20}]
     assert "Sleep: 0h 20m" in orchestrator.orchestrate(days, {}, "daily", "sleep")["text"]
     assert "Sleep: 0h 15m" in orchestrator.orchestrate(days, {}, "daily", "sleep last week")["text"]
 
-    provider_calls = []
-    monkeypatch.setenv("COACH_EXTERNAL", "true")
-    monkeypatch.setenv("COACH_URL", "https://coach.example/v1")
+
+def fake_ai(monkeypatch, *outputs):
+    """Answer each AI request with the next output, and return the requests made."""
+    sent, waiting = [], list(outputs)
+
+    def post(url, **kwargs):
+        sent.append(json.loads(json.dumps(kwargs["json"])))
+        output = waiting.pop(0) if len(waiting) > 1 else waiting[0]
+        request = httpx.Request("POST", url)
+        if isinstance(output, int):
+            return httpx.Response(output, request=request)
+        return httpx.Response(200, request=request, json={"status": "completed", "output": output})
+
     monkeypatch.setenv("COACH_KEY", "test")
-    monkeypatch.setenv("COACH_MODEL", "test-model")
-    monkeypatch.setattr(
-        "coach.httpx.post",
-        lambda *args, **kwargs: provider_calls.append(kwargs["json"]) or type(
-            "Response", (), {
-                "raise_for_status": lambda self: None,
-                "json": lambda self: {"choices": [{"message": {"content": "answer"}}]},
-            }
-        )(),
-    )
-    result = orchestrator.orchestrate(days, {}, "daily", "What happened with my sleep last week?")
-    assert result["advice"] == "answer"
-    assert "What happened with my sleep last week?" in provider_calls[0]["messages"][1]["content"]
-    assert "Daily averages" in provider_calls[0]["messages"][1]["content"]
+    monkeypatch.setattr("ai.httpx.post", post)
+    return sent
+
+
+def said(text):
+    return [{"type": "message", "content": [{"type": "output_text", "text": text}]}]
+
+
+def called(name, **arguments):
+    return [
+        {"type": "reasoning", "id": "rs_1", "summary": []},
+        {"type": "function_call", "call_id": "call_1", "name": name, "arguments": json.dumps(arguments)},
+    ]
+
+
+def bench(client, date, weight):
+    body = {
+        "date": date, "name": "Push", "startedAt": date + "T10:00:00Z", "duration": 60,
+        "exercises": [{"name": "Bench press", "sets": [{"reps": 10, "weight": 40, "setType": "warm_up"}, {"reps": 6, "weight": weight}]}],
+    }
+    assert client.post("workouts", json=body).status_code == 200
+
+
+def test_coach_looks_up_data_and_remembers_the_conversation(client, monkeypatch):
+    bench(client, "2026-04-01", 60)
+    bench(client, "2026-04-08", 65)
+    lookup = called("get_exercise_history", exercise="bench", start_date="2026-04-01", end_date="2026-04-30")
+    sent = fake_ai(monkeypatch, lookup, said("Up 5 kg."))
+    history = [{"question": "Hi", "answer": "Hello"}]
+    reply = client.post("chat", json={"message": "Is my bench improving?", "history": history}).json()
+    assert reply == {"text": "Up 5 kg.", "advice": "Up 5 kg.", "sections": []}
+    assert [item["content"] for item in sent[0]["input"]] == ["Hi", "Hello", "Is my bench improving?"]
+    # The second request carries the reasoning and the call back, with what the tool found.
+    assert [item.get("type") for item in sent[1]["input"][3:]] == ["reasoning", "function_call", "function_call_output"]
+    sessions = json.loads(sent[1]["input"][-1]["output"])["sessions"]
+    assert [item["estimatedOneRepMaxKg"] for item in sessions] == [72, 78]
+    assert sessions[0]["sets"] == "10x40kg warm up, 6x60kg"
+
+
+def test_coach_survives_bad_tool_calls_and_never_loops_forever(client, monkeypatch):
+    sent = fake_ai(monkeypatch, called("get_days", start_date="soon", end_date="2026-04-01"))
+    reply = client.post("chat", json={"message": "sleep"}).json()
+    assert len(sent) == 6 and sent[-1]["tool_choice"] == "none"
+    assert "error" in json.loads(sent[1]["input"][-1]["output"])
+    # The app's own numbers still arrive when the AI cannot answer.
+    assert "too long" in reply["advice"] and reply["sections"][0]["title"] == "Recovery"
+    fake_ai(monkeypatch, 429)
+    assert "limit" in client.post("reports", json={"period": "weekly"}).json()["advice"]
+
+
+def test_coach_tools_use_corrected_days_and_shorten_long_ranges(client):
+    client.post("weights", json={"date": "2026-04-01", "weight": 80, "requestId": "w"})
+    client.post("nutrition", json={"date": "2026-04-02", "name": "Lunch", "mealType": "lunch", "calories": 700})
+    tools = main.mcp_app.tools
+    days = tools["get_days"]("2026-04-01", "2026-04-03")["days"]
+    assert days[1] == {"date": "2026-04-02", "weight": 80, "calories": 700}
+    weeks = tools["get_days"]("2026-04-01", "2026-05-31")["weeks"]
+    assert (len(weeks), weeks[0]["calories"], weeks[0]["caloriesDays"]) == (9, 700, 1)
+    assert tools["get_food_log"]("2026-04-01", "2026-04-03") == [
+        {"date": "2026-04-02", "meal": "lunch", "name": "Lunch", "calories": 700}
+    ]
+    assert tools["get_exercise_history"]("squat", "2026-04-01", "2026-04-03") == {"sessions": [], "loggedExercises": []}
+    with pytest.raises(ValueError, match="366"):
+        tools["get_days"]("2024-01-01", "2026-04-03")
+
+
+def test_barcode_finds_own_food_then_open_food_facts(client, monkeypatch):
+    asked = []
+    product = {"code": "8901058000290", "product_name": "Noodles", "brands": "Maggi", "nutriments": {"energy-kcal_100g": 384}}
+
+    def get(url, **kwargs):
+        asked.append(url)
+        known = "8901058000290" in url
+        return httpx.Response(200 if known else 404, request=httpx.Request("GET", url), json={"product": product} if known else {})
+
+    monkeypatch.setattr(nutrition.httpx, "get", get)
+    assert client.get("nutrition/barcode/8901058000290").json()["food"]["name"] == "Noodles"
+    assert client.get("nutrition/barcode/8901058000290").json()["food"]["brand"] == "Maggi"
+    assert len(asked) == 1
+    assert client.get("nutrition/barcode/0012345678905").json() == {"sourceId": "barcode:12345678905", "food": None}
+    body = {"name": "Oat bar", "brand": "Local", "nutrientsPer100g": {"caloriesKcal": 400}, "servingG": 40}
+    client.post("nutrition/foods", json={**body, "barcode": "0012345678905"})
+    client.post("nutrition/foods", json={**body, "name": "My noodles", "barcode": "8901058000290"})
+    # The same packet read without its leading zeros, and the user's own values before the public ones.
+    assert client.get("nutrition/barcode/12345678905").json()["food"]["name"] == "Oat bar"
+    assert client.get("nutrition/barcode/8901058000290").json()["food"]["name"] == "My noodles"
+    assert client.get("nutrition/barcode/abc").status_code == 422
+
+
+def test_label_photo_gives_values_to_check(client, monkeypatch):
+    photo = {"photos": ["data:image/jpeg;base64,AAAA"]}
+    assert client.post("nutrition/label", json=photo).status_code == 502
+    label = {
+        "readable": True, "name": "Oat bar", "brand": "Local", "per": "100", "servingG": 40,
+        "calories": 400, "protein": 10, "carbs": 60, "fat": 13, "fiber": None,
+    }
+    sent = fake_ai(monkeypatch, said(json.dumps(label)))
+    found = client.post("nutrition/label", json=photo).json()
+    assert (found["name"], found["per"], found["servingG"], found["warnings"]) == ("Oat bar", "100", 40, [])
+    assert sent[0]["input"][0]["content"][0]["image_url"] == photo["photos"][0]
+    fake_ai(monkeypatch, said(json.dumps({**label, "calories": 1670})))
+    assert "397 kcal" in client.post("nutrition/label", json=photo).json()["warnings"][0]
+    fake_ai(monkeypatch, said(json.dumps({**label, "readable": False})))
+    failed = client.post("nutrition/label", json=photo)
+    assert failed.status_code == 502 and "try again" in failed.json()["detail"]
+    assert client.post("nutrition/label", json={"photos": ["https://example.com/a.jpg"]}).status_code == 422
 
 
 def test_weekly_review_uses_each_days_target_and_compares_weeks():

@@ -29,7 +29,6 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           API_TOKEN: ${{ secrets.API_TOKEN }}
           FITNESS_HOST: ${{ vars.FITNESS_HOST || secrets.FITNESS_HOST }}
-          COACH_EXTERNAL: ${{ vars.COACH_EXTERNAL }}
           COACH_URL: ${{ vars.COACH_URL }}
           COACH_KEY: ${{ secrets.COACH_KEY }}
           COACH_MODEL: ${{ vars.COACH_MODEL }}
@@ -70,7 +69,7 @@ jobs:
           if not re.fullmatch(r"[a-zA-Z0-9.-]+", os.environ["FITNESS_HOST"]):
               raise SystemExit("FITNESS_HOST must be a hostname")
           fields = (
-              "DATABASE_URL", "API_TOKEN", "FITNESS_HOST", "COACH_EXTERNAL", "COACH_URL",
+              "DATABASE_URL", "API_TOKEN", "FITNESS_HOST", "COACH_URL",
               "COACH_KEY", "COACH_MODEL", "MCP_ALLOWED_HOSTS", "MCP_ALLOWED_ORIGINS",
               "ZEPP_TOKEN", "ZEPP_USER_ID", "ZEPP_BASE_URL", "USDA_FDC_API_KEY", "OPENFOODFACTS_CONTACT_EMAIL",
           )

@@ -1,0 +1,169 @@
+"""What the AI coach and MCP clients can look up. Read-only, and in the app's own corrected numbers."""
+
+from datetime import date
+from statistics import mean
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select
+
+import db
+import targets
+from analytics import history
+
+MAX_DAYS = 366
+DAY_FIELDS = (
+    "steps", "activeCalories", "sleep", "hrv", "restingHeartRate", "weight",
+    "calories", "protein", "carbs", "fat", "fiber", "volume",
+)
+
+
+def _range(start_date, end_date):
+    start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
+    if start > end:
+        raise ValueError("start_date must be on or before end_date")
+    if (end - start).days >= MAX_DAYS:
+        raise ValueError(f"Ask for at most {MAX_DAYS} days")
+    return start, end
+
+
+def _goals(conn):
+    return conn.scalar(select(db.goals.c.data).where(db.goals.c.id == 1)) or {}
+
+
+def _logs(kind, start, end):
+    with db.engine.connect() as conn:
+        return conn.execute(
+            select(db.logs.c.date, db.logs.c.data)
+            .where(db.logs.c.kind == kind, db.logs.c.date.between(start, end))
+            .order_by(db.logs.c.date, db.logs.c.id)
+        ).all()
+
+
+def _known(values):
+    return {key: value for key, value in values.items() if value not in (None, "", [], {})}
+
+
+def get_days(start_date: str, end_date: str, time_zone: str = "UTC") -> dict:
+    """Daily totals: steps, active calories, sleep, HRV, resting heart rate, weight, food, targets and kg lifted.
+
+    More than 31 days come back as averages per week. A missing value was not recorded; it is not zero.
+    """
+    start, end = _range(start_date, end_date)
+    tz = ZoneInfo(time_zone)
+    with db.engine.begin() as conn:
+        db.lock(conn)
+        days = targets.per_day(conn, history(conn, end, tz, (end - start).days + 1), _goals(conn))
+    rows = []
+    for day in days:
+        row = {key: day.get(key) for key in DAY_FIELDS}
+        row["calorieTarget"] = (day["targets"] or {}).get("calories")
+        row["proteinTarget"] = (day["targets"] or {}).get("protein")
+        rows.append({"date": day["date"], **_known(row)})
+    units = "sleep in minutes; activeCalories, calories in kcal; protein, carbs, fat, fiber in g; hrv in ms; restingHeartRate in bpm; weight, volume in kg"
+    if len(rows) <= 31:
+        return {"units": units, "days": rows}
+    weeks = []
+    for index in range(0, len(rows), 7):
+        part = rows[index:index + 7]
+        week = {"from": part[0]["date"], "to": part[-1]["date"]}
+        for key in (*DAY_FIELDS, "calorieTarget", "proteinTarget"):
+            values = [row[key] for row in part if key in row]
+            if values:
+                week[key] = round(mean(values), 1)
+                week[key + "Days"] = len(values)
+        weeks.append(week)
+    return {"units": units, "note": "Averages over the days recorded; <name>Days is how many.", "weeks": weeks}
+
+
+def _set_text(lift):
+    reps = f"{lift['reps']}" + (f"/{lift['repsRight']}" if lift.get("repsRight") is not None else "")
+    kind = "" if lift.get("setType", "normal") == "normal" else " " + lift["setType"].replace("_", " ")
+    return f"{reps}x{lift['weight']:g}kg{kind}"
+
+
+def get_workouts(start_date: str, end_date: str) -> list[dict]:
+    """Workouts with type, minutes, calories, distance, heart rate and the exercises done."""
+    result = []
+    for row in _logs("workouts", *_range(start_date, end_date)):
+        data = row.data
+        extra = data.get("activityData") or {}
+        result.append(_known({
+            "date": row.date.isoformat(), "name": data.get("name"), "type": data.get("activityType"),
+            "minutes": data.get("duration"), "exercises": [item["name"] for item in data.get("exercises") or []],
+            **{key: extra.get(key) for key in ("calories", "distanceKm", "averagePace", "averageHeartRate")},
+            "notes": data.get("notes"),
+        }))
+    return result[-200:]
+
+
+def get_exercise_history(exercise: str, start_date: str, end_date: str) -> dict:
+    """Every set of one exercise by day, written reps x kg, with the estimated one-rep max.
+
+    Without a match it lists the exercise names that were logged.
+    """
+    wanted, names, sessions = exercise.strip().casefold(), set(), []
+    for row in _logs("workouts", *_range(start_date, end_date)):
+        for item in row.data.get("exercises") or []:
+            names.add(item["name"])
+            if not wanted or wanted not in item["name"].casefold():
+                continue
+            working = [lift for lift in item["sets"] if lift.get("setType") != "warm_up"] or item["sets"]
+            # Epley. Past 12 reps it says little about strength.
+            best = max((lift["weight"] * (1 + lift["reps"] / 30) for lift in working if lift["reps"] <= 12), default=None)
+            sessions.append(_known({
+                "date": row.date.isoformat(), "exercise": item["name"],
+                "sets": ", ".join(_set_text(lift) for lift in item["sets"]),
+                "estimatedOneRepMaxKg": round(best, 1) if best else None,
+            }))
+    return {"sessions": sessions[-100:]} if sessions else {"sessions": [], "loggedExercises": sorted(names)}
+
+
+def get_food_log(start_date: str, end_date: str) -> list[dict]:
+    """Meals eaten, with the foods in them and their calories and macros."""
+    return [
+        _known({
+            "date": row.date.isoformat(), "meal": row.data.get("mealType"), "name": row.data.get("name"),
+            "foods": [f"{item['name']} {item['quantity']:g} g" for item in row.data.get("ingredients") or []],
+            **{key: row.data.get(key) for key in ("calories", "protein", "carbs", "fat", "fiber")},
+            "notes": row.data.get("notes"),
+        })
+        for row in _logs("nutrition", *_range(start_date, end_date))
+    ][-200:]
+
+
+def get_profile() -> dict:
+    """The goal, body details, and the daily intake for a day without a workout."""
+    with db.engine.connect() as conn:
+        return _known(targets.apply(conn, _goals(conn)))
+
+
+FUNCTIONS = (get_days, get_workouts, get_exercise_history, get_food_log, get_profile)
+
+
+def for_coach(time_zone):
+    """The same functions described for the AI, with the time zone already settled."""
+    dates = {
+        "start_date": {"type": "string", "description": "YYYY-MM-DD"},
+        "end_date": {"type": "string", "description": "YYYY-MM-DD, included"},
+    }
+    fields = {
+        "get_days": dates, "get_workouts": dates, "get_food_log": dates, "get_profile": {},
+        "get_exercise_history": {
+            "exercise": {"type": "string", "description": "Part of the name, such as 'bench'. Empty lists all names."},
+            **dates,
+        },
+    }
+
+    def days(start_date, end_date):
+        return get_days(start_date, end_date, time_zone)
+
+    return {
+        function.__name__: ({
+            "type": "function", "name": function.__name__, "description": function.__doc__, "strict": True,
+            "parameters": {
+                "type": "object", "properties": fields[function.__name__],
+                "required": list(fields[function.__name__]), "additionalProperties": False,
+            },
+        }, days if function is get_days else function)
+        for function in FUNCTIONS
+    }

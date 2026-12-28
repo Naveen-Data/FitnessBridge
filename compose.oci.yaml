@@ -8,7 +8,6 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
       API_TOKEN: ${API_TOKEN:?set API_TOKEN}
-      COACH_EXTERNAL: ${COACH_EXTERNAL:-false}
       COACH_URL: ${COACH_URL:-}
       COACH_KEY: ${COACH_KEY:-}
       COACH_MODEL: ${COACH_MODEL:-}
