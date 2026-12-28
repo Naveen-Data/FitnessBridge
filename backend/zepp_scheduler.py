@@ -45,6 +45,13 @@ def run() -> None:
         if last_day != today:
             # Re-import yesterday's recovery to catch sleep finalized after midnight.
             sync_day(today - timedelta(days=1))
+            try:
+                signal.alarm(120)
+                logger.info("Zepp 30-day chart sync: %s", import_chart_range(today - timedelta(days=30), today))
+            except Exception as exc:
+                logger.error("Zepp 30-day chart sync failed (%s)", type(exc).__name__)
+            finally:
+                signal.alarm(0)
             last_day = today
         sync_day(today)
         time.sleep(max(0, INTERVAL_SECONDS - (time.monotonic() - started)))

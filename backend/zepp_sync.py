@@ -1,5 +1,6 @@
 import os
 from datetime import date, datetime, time, timedelta
+from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
@@ -7,7 +8,12 @@ from zepp_export.client import ZeppClient
 from zepp_export.exceptions import ZeppAPIError, ZeppAuthError, ZeppDecodeError
 
 import db
+import schemas as s
 from analytics import sleep_bounds
+from workouts import save_workout
+
+# Zepp sport codes; anything else is shown as a generic Zepp workout.
+SPORTS = {1: ("Running", "running"), 9: ("Cycling", "cycling"), 52: ("Strength training", "strength")}
 
 
 def _replace_daily_log(conn, kind, day, data):
@@ -20,14 +26,33 @@ def import_chart_range(start: date, end: date):
     token, user = os.getenv("ZEPP_TOKEN"), os.getenv("ZEPP_USER_ID")
     if not token or not user:
         raise HTTPException(503, "Zepp credentials missing")
-    try:
-        client = ZeppClient(token, user, os.getenv("ZEPP_BASE_URL", "https://api-mifit-us2.zepp.com"))
-        training = client.get_training_load(start.isoformat(), end.isoformat())
-        stress = client.get_stress(start.isoformat(), end.isoformat())
-    except ZeppAuthError:
-        raise HTTPException(502, "Check Zepp credentials") from None
-    except (ZeppAPIError, ZeppDecodeError, OSError, ValueError):
-        raise HTTPException(502, "Zepp chart request failed") from None
+    client = ZeppClient(token, user, os.getenv("ZEPP_BASE_URL", "https://api-mifit-us2.zepp.com"))
+    failed = []
+
+    def fetch(name, call):
+        # One broken Zepp endpoint must not block the others.
+        try:
+            return call()
+        except ZeppAuthError:
+            raise HTTPException(502, "Check Zepp credentials") from None
+        except (ZeppAPIError, ZeppDecodeError, OSError, ValueError, KeyError):
+            failed.append(name)
+            return []
+
+    span = client._date_to_ms(start.isoformat()), client._end_of_day_ms(end.isoformat())
+    # Not client.get_training_load: it asks for all history and gets only the oldest 200 days.
+    training = fetch("training load", lambda: client._fetch_events_v2("exertion", "algo_result", *span))
+    weekly = fetch("weekly load", lambda: client._request(
+        "GET", f"/v2/watch/users/{client.user_id}/WatchSportStatistics/SPORT_LOAD",
+        params={"startDay": start.isoformat(), "endDay": end.isoformat(), "limit": 100},  # Zepp rejects 1000
+    ).get("items", []))
+    readiness = fetch("readiness", lambda: client._fetch_events_v2("readiness", "watch_score", *span))
+    sports = fetch("workouts", lambda: client._request(
+        "GET", "/v1/sport/run/history.json", params={"source": "run.mifit.huami.com"},
+    )["data"]["summary"])
+    stress = fetch("stress", lambda: client.get_stress(start.isoformat(), end.isoformat()))
+    if len(failed) == 5:
+        raise HTTPException(502, "Zepp chart request failed")
 
     stress_by_day = {}
     for record in stress:
@@ -42,15 +67,88 @@ def import_chart_range(start: date, end: date):
         if isinstance(stamp, (int, float)):
             record_day = datetime.fromtimestamp(stamp / 1000).date()
             if start <= record_day <= end:
-                load_by_day[record_day] = record
+                value = record.get("value") or {}
+                load_by_day[record_day] = {key: value.get(key) for key in ("atl", "ctl", "tsb")}
+    for record in weekly:
+        try:
+            record_day = date.fromisoformat(record["dayId"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        if start <= record_day <= end:
+            load_by_day.setdefault(record_day, {}).update(
+                weekly_load=record.get("wtlSum"),
+                optimal_min=record.get("wtlSumOptimalMin"),
+                optimal_max=record.get("wtlSumOptimalMax"),
+            )
+    hrv_rows = {}
+    for record in sorted(readiness, key=lambda item: item.get("timestamp") or 0):
+        stamp, value = record.get("timestamp"), (record.get("value") or {}).get("sleepHRV")
+        # 255 is Zepp's "not measured".
+        if not isinstance(stamp, (int, float)) or type(value) is not int or not 0 < value < 255:
+            continue
+        measured = datetime.fromtimestamp(stamp / 1000).astimezone()
+        if start <= measured.date() <= end:
+            hrv_rows[measured.date()] = {
+                "metric": "hrv",
+                "uuid": uuid5(NAMESPACE_URL, f"zepp:{measured.date()}:sleepHRV"),
+                "start": measured,
+                "end": measured,
+                "source": "Zepp Cloud",
+                "unit": "ms",
+                "value": value,
+            }
     with db.engine.begin() as conn:
         db.lock(conn)
         for day, record in stress_by_day.items():
             _replace_daily_log(conn, "zepp_stress", day, record)
         for day, record in load_by_day.items():
-            _replace_daily_log(conn, "zepp_training_load", day, record)
+            # Keep yesterday's figures if only one of the two load requests answered.
+            previous = conn.execute(db.logs.select().where(
+                db.logs.c.kind == "zepp_training_load", db.logs.c.date == day
+            )).first()
+            _replace_daily_log(conn, "zepp_training_load", day, {**(previous.data if previous else {}), **record})
+        db.upsert_samples(conn, list(hrv_rows.values()))
+        workouts = _import_workouts(conn, sports, start, end)
         conn.execute(db.summaries.delete())
-    return {"stressDays": sum(bool(items) for items in stress_by_day.values()), "trainingLoadDays": len(load_by_day)}
+    return {
+        "stressDays": sum(bool(items) for items in stress_by_day.values()),
+        "trainingLoadDays": len(load_by_day),
+        "hrvDays": len(hrv_rows),
+        "workouts": workouts,
+        "failed": failed,
+    }
+
+
+def _import_workouts(conn, sports, start, end):
+    # Import each session once, so later edits and deletions in FitnessBridge stick.
+    seen = set()
+    for row in conn.execute(db.logs.select().where(db.logs.c.kind.in_(["workouts", "zepp_deleted"]))):
+        for record in row.data.get("sourceRecords") or [row.data]:
+            if record.get("sourceId"):
+                seen.add(record["sourceId"])
+    added = 0
+    for item in sports:
+        try:
+            track = str(item["trackid"])
+            started = datetime.fromtimestamp(int(track)).astimezone()
+            minutes = round(int(item["run_time"]) / 60)
+            if track in seen or minutes < 1 or not start <= started.date() <= end:
+                continue
+            name, activity = SPORTS.get(item.get("type"), ("Zepp workout", "custom"))
+            details = {"calories": round(float(item.get("calorie") or 0))}
+            heart = round(float(item.get("avg_heart_rate") or 0))
+            if heart > 0:
+                details["averageHeartRate"] = heart
+            workout = s.Workout(
+                date=started.date(), startedAt=started, name=name, activityType=activity,
+                source="zepp", sourceId=track, duration=minutes, activityData=details,
+            )
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+        save_workout(conn, workout)
+        seen.add(track)
+        added += 1
+    return added
 
 
 def import_steps(day: date):
@@ -68,6 +166,7 @@ def import_steps(day: date):
     if not result:
         return {"imported": False}
     steps = result.get("total_steps")
+    calories = result.get("calories")
     if type(steps) is not int or steps < 0 or result.get("date") != day.isoformat():
         raise HTTPException(502, "Invalid Zepp daily total")
     with db.engine.begin() as conn:
@@ -78,7 +177,7 @@ def import_steps(day: date):
             )
         )
         conn.execute(
-            db.logs.insert().values(kind="zepp_steps", date=day, data={"steps": steps})
+            db.logs.insert().values(kind="zepp_steps", date=day, data={"steps": steps, "calories": calories})
         )
         conn.execute(db.summaries.delete().where(db.summaries.c.date == day))
     return {"imported": True, "steps": steps}
@@ -116,9 +215,7 @@ def import_recovery(day: date, timezone: str = "UTC"):
         heart_rows.append(
             {
                 "metric": "heartRate",
-                "uuid": __import__("uuid").uuid5(
-                    __import__("uuid").NAMESPACE_URL, f"zepp:{day}:heartRate:{minute}"
-                ),
+                "uuid": uuid5(NAMESPACE_URL, f"zepp:{day}:heartRate:{minute}"),
                 "start": start,
                 "end": start,
                 "source": "Zepp Cloud",
@@ -177,10 +274,7 @@ def import_recovery(day: date, timezone: str = "UTC"):
         sleep_rows.append(
             {
                 "metric": "sleep",
-                "uuid": __import__("uuid").uuid5(
-                    __import__("uuid").NAMESPACE_URL,
-                    f"zepp:{day}:sleep:{start.isoformat()}:{name}",
-                ),
+                "uuid": uuid5(NAMESPACE_URL, f"zepp:{day}:sleep:{start.isoformat()}:{name}"),
                 "start": start,
                 "end": end,
                 "source": "Zepp Cloud",

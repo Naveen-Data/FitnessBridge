@@ -170,6 +170,7 @@ class Workout(LogEntry):
         "strength", "running", "hyrox", "boxing", "swimming", "cycling", "mma", "custom"
     ] = "strength"
     exercises: list[Exercise] = Field(default_factory=list, max_length=100)
+    duration: Annotated[float, Field(ge=0, le=100000)] | None = None
     split: str | None = Field(None, max_length=80)
     workoutDay: str | None = Field(None, max_length=80)
     muscleGroups: list[Name] = Field(default_factory=list, max_length=30)

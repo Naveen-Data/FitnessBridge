@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from uuid import uuid4
 
 import pytest
@@ -528,6 +528,54 @@ def test_zepp_sleep_stop_minute_is_inclusive(client, monkeypatch):
     })
     assert client.post("zepp/recovery", params={"date": day}).status_code == 200
     assert client.get("daily", params={"date": day}).json()["sleep"] == 71
+
+
+def test_zepp_range_imports_hrv_load_and_workouts_once(client, monkeypatch):
+    from zepp_export.client import ZeppClient
+
+    monkeypatch.setenv("ZEPP_TOKEN", "test")
+    monkeypatch.setenv("ZEPP_USER_ID", "test")
+    stamp = int(datetime.fromisoformat(day + "T12:00:00+00:00").timestamp())
+
+    def events(self, kind, sub, start, end, limit=200):
+        value = {"sleepHRV": 57} if kind == "readiness" else {"atl": 50, "ctl": 36, "tsb": -14}
+        return [{"timestamp": stamp * 1000, "value": value}]
+
+    def request(self, method, path, **kwargs):
+        if "SPORT_LOAD" in path:
+            return {"items": [{"dayId": day, "wtlSum": 289}]}
+        session = {"trackid": str(stamp), "run_time": "3341", "calorie": "397.0", "avg_heart_rate": "118.0", "type": 52}
+        return {"data": {"summary": [session]}}
+
+    monkeypatch.setattr(ZeppClient, "_fetch_events_v2", events)
+    monkeypatch.setattr(ZeppClient, "_request", request)
+    monkeypatch.setattr(ZeppClient, "get_stress", lambda self, a, b: [])
+    monkeypatch.setattr(ZeppClient, "get_steps", lambda self, d: {"date": d, "total_steps": 5347, "calories": 593})
+
+    sync(client, "hrv", [sample("com.apple.health", metric="hrv", unit="ms", value=40)])
+    import zepp_sync
+
+    first = zepp_sync.import_chart_range(date.fromisoformat(day), date.fromisoformat(day))
+    assert (first["hrvDays"], first["workouts"]) == (1, 1)
+    assert client.post("zepp/sync", params={"date": day}).status_code == 200
+    data = client.get("daily", params={"date": day}).json()
+    assert (data["hrv"], data["steps"], data["activeCalories"]) == (57, 5347, 593)
+    load = client.get("zepp/charts", params={"fromDate": day, "toDate": day}).json()[0]
+    assert (load["atl"], load["weekly_load"]) == (50, 289)
+
+    [workout] = client.get("workouts").json()
+    assert (workout["duration"], workout["activityData"]["calories"]) == (56, 397)
+    assert client.delete(f"workouts/{workout['id']}").status_code == 200
+
+    def broken(self, kind, sub, start, end, limit=200):
+        raise ValueError(kind)
+
+    monkeypatch.setattr(ZeppClient, "_fetch_events_v2", broken)
+    partial = zepp_sync.import_chart_range(date.fromisoformat(day), date.fromisoformat(day))
+    assert partial["failed"] == ["training load", "readiness"]
+    load = client.get("zepp/charts", params={"fromDate": day, "toDate": day}).json()[0]
+    assert load["atl"] == 50
+    assert zepp_sync.import_chart_range(date.fromisoformat(day), date.fromisoformat(day))["workouts"] == 0
 
 
 def test_zepp_chart_range(client):
