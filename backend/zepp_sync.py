@@ -1,14 +1,20 @@
+import json
 import os
+from base64 import urlsafe_b64encode
+from contextlib import suppress
 from datetime import date, datetime, time, timedelta
+from hashlib import sha256
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
 from zepp_export.client import ZeppClient
 from zepp_export.exceptions import ZeppAPIError, ZeppAuthError, ZeppDecodeError
 
 import db
 import schemas as s
+import zepp_status
 from analytics import sleep_bounds
 from workouts import save_workout
 from zepp_status import tracked
@@ -18,7 +24,70 @@ ZONE = ZoneInfo("Asia/Kolkata")
 SPORTS = {1: ("Running", "running"), 9: ("Cycling", "cycling"), 52: ("Strength training", "strength")}
 
 
-AUTH_FAILED = "Zepp sign-in failed: the auth token has likely expired. Update ZEPP_TOKEN on the server."
+AUTH_FAILED = "Zepp sign-in failed: the auth token has likely expired. Paste a new one in Settings."
+
+
+def _cipher():
+    # Keeps the token unreadable in database backups. A new API_TOKEN means pasting it again.
+    return Fernet(urlsafe_b64encode(sha256(b"zepp-login:" + os.environ["API_TOKEN"].encode()).digest()))
+
+
+def _login():
+    """The token and user ID saved from the app, else the ones the server was deployed with."""
+    with db.engine.connect() as conn:
+        saved = conn.scalar(db.logs.select().with_only_columns(db.logs.c.data).where(db.logs.c.kind == "zepp_login"))
+    if saved:
+        try:
+            return tuple(json.loads(_cipher().decrypt(saved["login"])))
+        except InvalidToken:
+            pass
+    return os.getenv("ZEPP_TOKEN"), os.getenv("ZEPP_USER_ID")
+
+
+def _client(login=None):
+    token, user = login or _login()
+    if not token or not user:
+        raise HTTPException(503, "Zepp is not signed in. Paste a token in Settings.")
+    return ZeppClient(token, user, os.getenv("ZEPP_BASE_URL", "https://api-mifit-us2.zepp.com"))
+
+
+def save_login(token, user=None):
+    """Keep a new token once Zepp accepts it, and bring today up to date. Returns the earlier days still to fetch."""
+    login = token, user or _login()[1]
+    if not login[1]:
+        raise HTTPException(502, "Enter your Zepp user ID too.")
+    today = datetime.now(ZONE).date()
+    try:
+        _client(login).get_steps(today.isoformat())
+    except ZeppAuthError:
+        raise HTTPException(502, "Zepp refused this token. Nothing was changed.") from None
+    except (ZeppAPIError, ZeppDecodeError, OSError, ValueError):
+        raise HTTPException(502, "Zepp did not answer, so the token was not saved. Try again.") from None
+    with db.engine.begin() as conn:
+        db.lock(conn)
+        failing = [value for key, value in zepp_status.read(conn).items() if key in zepp_status.DAILY and value.get("error")]
+        conn.execute(db.logs.delete().where(db.logs.c.kind == "zepp_login"))
+        conn.execute(db.logs.insert().values(
+            kind="zepp_login", date=today, data={"login": _cipher().encrypt(json.dumps(login).encode()).decode()},
+        ))
+    catch_up([today])
+    if not failing:
+        return []
+    known = [datetime.fromisoformat(value["ok"]).astimezone(ZONE).date() for value in failing if value.get("ok")]
+    first = max(min(known, default=date.min), today - timedelta(days=14))
+    return [today - timedelta(days=back) for back in range(1, (today - first).days + 1)]
+
+
+def catch_up(days):
+    if not days:
+        return
+    for call in (
+        *(lambda day=day: import_recovery(day, ZONE.key) for day in days),
+        *(lambda day=day: import_steps(day) for day in days),
+        lambda: import_chart_range(min(days), max(days)),
+    ):
+        with suppress(Exception):  # each import notes its own failure in the status
+            call()
 
 
 def _replace_daily_log(conn, kind, day, data):
@@ -29,10 +98,7 @@ def _replace_daily_log(conn, kind, day, data):
 
 @tracked("charts")
 def import_chart_range(start: date, end: date):
-    token, user = os.getenv("ZEPP_TOKEN"), os.getenv("ZEPP_USER_ID")
-    if not token or not user:
-        raise HTTPException(503, "Zepp credentials missing")
-    client = ZeppClient(token, user, os.getenv("ZEPP_BASE_URL", "https://api-mifit-us2.zepp.com"))
+    client = _client()
     failed = []
 
     def fetch(name, call):
@@ -201,12 +267,8 @@ def _add_workout_readings(conn, day, stages):
 
 @tracked("steps")
 def import_steps(day: date):
-    token = os.getenv("ZEPP_TOKEN")
-    user = os.getenv("ZEPP_USER_ID")
-    if not token or not user:
-        raise HTTPException(503, "Zepp credentials missing")
     try:
-        client = ZeppClient(token, user, os.getenv("ZEPP_BASE_URL", "https://api-mifit-us2.zepp.com"))
+        client = _client()
         result = client.get_steps(day.isoformat())
     except ZeppAuthError:
         raise HTTPException(502, AUTH_FAILED) from None
@@ -235,11 +297,8 @@ def import_steps(day: date):
 
 @tracked("recovery")
 def import_recovery(day: date, timezone: str = "UTC"):
-    token, user = os.getenv("ZEPP_TOKEN"), os.getenv("ZEPP_USER_ID")
-    if not token or not user:
-        raise HTTPException(503, "Zepp credentials missing")
     try:
-        client = ZeppClient(token, user, os.getenv("ZEPP_BASE_URL", "https://api-mifit-us2.zepp.com"))
+        client = _client()
         readings = client.get_heart_rate(day.isoformat())
         sleep = client.get_sleep(day.isoformat()) or {}
     except ZeppAuthError:

@@ -8,7 +8,16 @@ from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Path, Request
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Path,
+    Request,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -545,6 +554,20 @@ def sync_zepp_recovery(date: Date, timeZone: s.Zone = "UTC"):
     from zepp_sync import import_recovery
 
     return import_recovery(date, timeZone)
+
+
+@api.put("/zepp/login")
+def zepp_login(item: s.ZeppLogin, background: BackgroundTasks):
+    from zepp_sync import catch_up, save_login
+
+    missed = save_login(item.token, item.userId)
+    background.add_task(catch_up, missed)
+    return {"daysToFetch": len(missed)}
+
+
+@api.get("/ai/usage")
+def ai_usage():
+    return ai.usage()
 
 
 @api.get("/zepp/charts")

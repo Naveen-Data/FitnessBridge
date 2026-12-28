@@ -35,6 +35,7 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      API_TOKEN: ${API_TOKEN:?set API_TOKEN}
       ZEPP_TOKEN: ${ZEPP_TOKEN:-}
       ZEPP_USER_ID: ${ZEPP_USER_ID:-}
       ZEPP_BASE_URL: ${ZEPP_BASE_URL:-https://api-mifit-us2.zepp.com}
