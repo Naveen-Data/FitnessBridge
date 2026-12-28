@@ -13,6 +13,7 @@ from analytics import sleep_bounds
 from workouts import save_workout
 from zepp_status import tracked
 
+ZONE = ZoneInfo("Asia/Kolkata")
 # Zepp sport codes; anything else is shown as a generic Zepp workout.
 SPORTS = {1: ("Running", "running"), 9: ("Cycling", "cycling"), 52: ("Strength training", "strength")}
 
@@ -161,6 +162,43 @@ def _import_workouts(conn, sports, start, end):
     return added
 
 
+def _add_workout_readings(conn, day, stages):
+    """Put what Zepp recorded while each workout of the day ran onto that workout."""
+    midnight = datetime.combine(day, time(), ZONE)
+    for row in conn.execute(db.logs.select().where(db.logs.c.kind == "workouts", db.logs.c.date == day)).all():
+        if not row.data.get("startedAt") or not row.data.get("duration"):
+            continue
+        began = datetime.fromisoformat(row.data["startedAt"])
+        ended = began + timedelta(minutes=row.data["duration"])
+        start = (began - midnight).total_seconds() / 60
+        end = start + row.data["duration"]
+        steps = metres = calories = 0
+        for stage in stages:
+            first, last = stage["start_minute"], stage["end_minute"] + 1
+            # ponytail: assumes even pacing within a stage; per-minute data if that is too coarse.
+            share = max(0, min(end, last) - max(start, first)) / max(1, last - first)
+            steps += stage["steps"] * share
+            metres += stage["distance_meters"] * share
+            calories += stage.get("calories", 0) * share
+        activity = dict(row.data.get("activityData") or {})
+        if round(steps):
+            activity["steps"] = round(steps)
+            if metres and not activity.get("distanceKm"):
+                activity["stepDistanceKm"] = round(metres / 1000, 2)
+            # Only when no Zepp workout gave a figure: these cover walking and running alone.
+            if round(calories) and not activity.get("calories"):
+                activity["stepCalories"] = round(calories)
+        heart = [r.value for r in conn.execute(db.samples.select().where(
+            db.samples.c.metric == "heartRate", db.samples.c.source == "Zepp Cloud",
+            db.samples.c.start >= began, db.samples.c.start < ended,
+        ))]
+        if heart and not activity.get("averageHeartRate"):
+            activity["bandAverageHeartRate"] = round(sum(heart) / len(heart))
+            activity["bandMaxHeartRate"] = round(max(heart))
+        if activity != (row.data.get("activityData") or {}):
+            conn.execute(db.logs.update().where(db.logs.c.id == row.id).values(data={**row.data, "activityData": activity}))
+
+
 @tracked("steps")
 def import_steps(day: date):
     token = os.getenv("ZEPP_TOKEN")
@@ -190,6 +228,7 @@ def import_steps(day: date):
         conn.execute(
             db.logs.insert().values(kind="zepp_steps", date=day, data={"steps": steps, "calories": calories})
         )
+        _add_workout_readings(conn, day, result.get("stages") or [])
         conn.execute(db.summaries.delete().where(db.summaries.c.date == day))
     return {"imported": True, "steps": steps}
 

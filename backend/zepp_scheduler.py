@@ -2,15 +2,15 @@ import logging
 import signal
 import time
 from datetime import date, datetime, timedelta
-from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
-from zepp_sync import import_chart_range, import_recovery, import_steps
+import db
+from workouts import remove_duplicates
+from zepp_sync import ZONE, import_chart_range, import_recovery, import_steps
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("zepp.scheduler")
-ZONE = ZoneInfo("Asia/Kolkata")
 INTERVAL_SECONDS = 10 * 60
 
 
@@ -52,6 +52,12 @@ def run() -> None:
                 logger.error("Zepp 30-day chart sync failed (%s)", type(exc).__name__)
             finally:
                 signal.alarm(0)
+            try:
+                with db.engine.begin() as conn:
+                    db.lock(conn)
+                    logger.info("Duplicate workouts merged: %s", remove_duplicates(conn))
+            except Exception as exc:
+                logger.error("Duplicate cleanup failed (%s)", type(exc).__name__)
             last_day = today
         sync_day(today)
         time.sleep(max(0, INTERVAL_SECONDS - (time.monotonic() - started)))
