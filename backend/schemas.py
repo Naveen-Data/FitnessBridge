@@ -229,6 +229,11 @@ class Goals(Model):
     sex: Literal["male", "female"] | None = None
 
 
+class ZeppLogin(Model):
+    token: Annotated[str, Field(pattern=r"^[!-~]+$", min_length=20, max_length=4000)]
+    userId: Annotated[str, Field(pattern=r"^\d{1,20}$")] | None = None
+
+
 class Report(Model):
     timeZone: Zone = "UTC"
     period: Literal["daily", "weekly"] = "daily"

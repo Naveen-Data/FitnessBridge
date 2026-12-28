@@ -10,6 +10,7 @@ dependencies = [
     "alembic",
     "python-dotenv",
     "httpx",
+    "cryptography",
     "zepp-export",
     "mcp>=2,<3",
 ]

@@ -3,11 +3,17 @@
 import json
 import os
 import time
+from datetime import UTC, datetime
 
 import httpx
+from sqlalchemy import select
+
+import db
 
 URL = "https://api.openai.com/v1/responses"
 MODEL = "gpt-5.6-luna"
+# The user's own cap, well inside OpenAI's free daily allowance. A question under way may finish past it.
+DAILY_TOKENS = 200_000
 MAX_ROUNDS = 6  # requests per question, so a confused model cannot run up a bill
 BUDGET = 40  # seconds for a whole question, inside the app's own wait
 
@@ -18,6 +24,38 @@ class AIError(Exception):
 
 def enabled():
     return bool(os.getenv("COACH_KEY"))
+
+
+def _used(conn):
+    # The allowance starts over at midnight UTC.
+    return conn.execute(select(db.logs).where(
+        db.logs.c.kind == "ai_usage", db.logs.c.date == datetime.now(UTC).date()
+    )).first()
+
+
+def usage():
+    """Tokens this server has used today, as OpenAI counted them."""
+    with db.engine.connect() as conn:
+        row = _used(conn)
+    return {"tokens": row.data["tokens"] if row else 0, "limit": DAILY_TOKENS}
+
+
+def _check_limit():
+    if usage()["tokens"] >= DAILY_TOKENS:
+        raise AIError("Today's AI limit is reached. It starts over at midnight UTC.")
+
+
+def _count(reply):
+    tokens = (reply.get("usage") or {}).get("total_tokens")
+    if type(tokens) is not int:
+        return
+    with db.engine.begin() as conn:
+        db.lock(conn)
+        row = _used(conn)
+        if row:
+            conn.execute(db.logs.update().where(db.logs.c.id == row.id).values(data={"tokens": row.data["tokens"] + tokens}))
+        else:
+            conn.execute(db.logs.insert().values(kind="ai_usage", date=datetime.now(UTC).date(), data={"tokens": tokens}))
 
 
 def _post(body, timeout):
@@ -40,6 +78,7 @@ def _post(body, timeout):
         reply = response.json()
         if not isinstance(reply.get("output"), list):
             raise ValueError
+        _count(reply)
         return reply
     except httpx.HTTPStatusError as exc:
         raise AIError({
@@ -65,6 +104,7 @@ def _text(reply):
 
 def ask(instructions, messages, tools=None):
     """Answer the last message, letting the model call `tools`: name -> (schema, function)."""
+    _check_limit()
     items = list(messages)
     declared = [schema for schema, _ in (tools or {}).values()]
     deadline = time.monotonic() + BUDGET
@@ -93,6 +133,7 @@ def ask(instructions, messages, tools=None):
 
 def read_images(instructions, images, name, schema):
     """What the pictures show, as an object of the given JSON schema."""
+    _check_limit()
     reply = _post({
         "instructions": instructions,
         "input": [{"role": "user", "content": [

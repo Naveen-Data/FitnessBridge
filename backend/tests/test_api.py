@@ -1,6 +1,6 @@
 import importlib.util
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -14,6 +14,7 @@ import main
 import mcp_server
 import nutrition
 import orchestrator
+import zepp_sync
 
 
 @pytest.fixture
@@ -99,7 +100,9 @@ def fake_ai(monkeypatch, *outputs):
         request = httpx.Request("POST", url)
         if isinstance(output, int):
             return httpx.Response(output, request=request)
-        return httpx.Response(200, request=request, json={"status": "completed", "output": output})
+        return httpx.Response(200, request=request, json={
+            "status": "completed", "output": output, "usage": {"total_tokens": 1000},
+        })
 
     monkeypatch.setenv("COACH_KEY", "test")
     monkeypatch.setattr("ai.httpx.post", post)
@@ -138,6 +141,12 @@ def test_coach_looks_up_data_and_remembers_the_conversation(client, monkeypatch)
     assert [item.get("type") for item in sent[1]["input"][3:]] == ["reasoning", "function_call", "function_call_output"]
     sessions = json.loads(sent[1]["input"][-1]["output"])["sessions"]
     assert [item["estimatedOneRepMaxKg"] for item in sessions] == [72, 78]
+    # Both requests count towards the day's allowance.
+    assert client.get("ai/usage").json() == {"tokens": 2000, "limit": 200_000}
+    # At the limit nothing more is sent, and the plain review answers instead.
+    monkeypatch.setattr("ai.DAILY_TOKENS", 2000)
+    reply = client.post("chat", json={"message": "sleep"}).json()
+    assert len(sent) == 2 and "limit" in reply["advice"] and reply["sections"]
     assert sessions[0]["sets"] == "10x40kg warm up, 6x60kg"
 
 
@@ -1017,3 +1026,46 @@ def test_a_workout_raises_only_its_own_day(client):
     # 1.2 x 1780 + 250, plus 1178 less the 178 resting kcal of those 144 minutes, at most the day's total.
     assert intakes() == [2390, 3390, 2390, 3490]
     assert client.get("goals").json()["calories"] == 2390
+
+
+def test_zepp_token_from_the_app_is_checked_encrypted_and_catches_up(client, monkeypatch):
+    from zepp_export.client import ZeppClient
+    from zepp_export.exceptions import ZeppAuthError
+
+    monkeypatch.setenv("ZEPP_TOKEN", "old-deployed-token")
+    monkeypatch.setenv("ZEPP_USER_ID", "42")
+    fetched = []
+
+    def steps(self, on):
+        if self.token != "fresh-token-from-the-app":
+            raise ZeppAuthError("expired")
+        fetched.append((self.user_id, on))
+        return {"date": on, "total_steps": 100}
+
+    monkeypatch.setattr(ZeppClient, "get_steps", steps)
+    monkeypatch.setattr(ZeppClient, "get_heart_rate", lambda self, on: [])
+    monkeypatch.setattr(ZeppClient, "get_sleep", lambda self, on: {})
+    monkeypatch.setattr(ZeppClient, "get_stress", lambda self, a, b: [])
+    monkeypatch.setattr(ZeppClient, "_fetch_events_v2", lambda self, *args, **kwargs: [])
+    monkeypatch.setattr(ZeppClient, "_request", lambda self, *args, **kwargs: {"data": {"summary": []}})
+
+    today = datetime.now(zepp_sync.ZONE).date()
+    assert client.post("zepp/sync", params={"date": str(today)}).status_code == 502
+    status = client.get("zepp/status").json()
+    assert not status["ok"] and "Settings" in status["message"]
+    with db.engine.begin() as conn:
+        last = (datetime.now(zepp_sync.ZONE) - timedelta(days=3)).isoformat(timespec="seconds")
+        data = {"steps": {"error": "expired", "since": last, "ok": last}}
+        conn.execute(db.logs.update().where(db.logs.c.kind == "zepp_status").values(data=data))
+
+    refused = client.put("zepp/login", json={"token": "another-expired-token"})
+    assert refused.status_code == 502 and "refused" in refused.json()["detail"]
+    assert client.put("zepp/login", json={"token": "fresh-token-from-the-app"}).json() == {"daysToFetch": 3}
+    assert client.get("zepp/status").json()["ok"]
+    assert {on for _, on in fetched} == {str(today - timedelta(days=back)) for back in range(4)}
+    with db.engine.connect() as conn:
+        saved = conn.scalar(select(db.logs.c.data).where(db.logs.c.kind == "zepp_login"))
+    assert "fresh" not in json.dumps(saved)
+    # A changed API token cannot read it, so the deployed one is used again.
+    monkeypatch.setenv("API_TOKEN", "x" * 32)
+    assert zepp_sync._login() == ("old-deployed-token", "42")
