@@ -171,7 +171,7 @@ def daily(conn, day, tz):
             data["weight"] = item.data["weight"]
         if item.kind == "workouts":
             volume.extend(
-                s["weight"] * s["reps"]
+                s["weight"] * (s["reps"] + (s.get("repsRight") or 0))
                 for e in item.data["exercises"]
                 for s in e["sets"]
             )

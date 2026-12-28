@@ -1,4 +1,6 @@
+import importlib.util
 from datetime import date, datetime
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -8,6 +10,7 @@ from sqlalchemy import create_engine, func, select, text
 import db
 import main
 import mcp_server
+import nutrition
 import orchestrator
 
 
@@ -815,3 +818,46 @@ def test_sessions_that_do_not_overlap_cannot_be_merged(client):
     response = client.post("workouts/merge", json={"ids": ids})
     assert response.status_code == 422 and "separate sessions" in response.json()["detail"]
     assert len(client.get("workouts", params={"date": "2026-03-09"}).json()) == 2
+
+
+migration_path = next(Path(__file__).parents[1].glob("migrations/versions/9c2f4a7d1e83_*.py"))
+spec = importlib.util.spec_from_file_location("fix_food_units", migration_path)
+migration = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(migration)
+
+
+def test_provider_units():
+    off = nutrition._off_profile({"calcium_100g": 0.11, "folates_100g": 0.00002, "sodium_100g": 0.04})
+    assert off["micronutrients"] == {"sodiumMg": 40, "calciumMg": 110, "folateMcg": 20}
+    profile, serving, basis = nutrition._usda_profile({
+        "dataType": "Branded", "servingSize": 28, "servingSizeUnit": "g",
+        "foodNutrients": [{"nutrientId": 1008, "value": 393}],
+    })
+    assert (profile["caloriesKcal"], serving, basis) == (393, 28, "per_100g")
+
+
+def test_saved_food_is_corrected(client):
+    inflated = {"caloriesKcal": 1403.5714, "proteinG": None, "micronutrients": {}}
+    off = {"caloriesKcal": 60, "micronutrients": {"calciumMg": 0.11}}
+    meal = {"date": "2026-04-01", "name": "Snack", "calories": 761.79, "micronutrients": {}, "ingredients": [
+        {"name": "Cheddar", "quantity": 50, "source": "usda", "sourceId": "1", "nutrientsPer100g": inflated},
+        {"name": "Skyr", "quantity": 100, "source": "open_food_facts", "sourceId": "2", "nutrientsPer100g": off},
+    ]}
+    with db.engine.begin() as conn:
+        conn.execute(db.nutrition_food.insert().values(
+            provider="usda", source_id="1", name="Cheddar", basis="per_100g", serving_g=28,
+            nutrients=inflated, data={"dataType": "Branded"}))
+        conn.execute(db.logs.insert().values(kind="nutrition", date=date(2026, 4, 1), data=meal))
+        migration.fix(conn)
+        fixed = conn.execute(db.logs.select().where(db.logs.c.kind == "nutrition")).first().data
+        food = conn.execute(db.nutrition_food.select()).first()
+    assert food.nutrients["caloriesKcal"] == 393
+    assert fixed["calories"] == 256.5
+    assert fixed["ingredients"][1]["nutrientsPer100g"]["micronutrients"] == {"calciumMg": 110}
+
+
+def test_one_sided_sets_count_both_sides(client):
+    body = {"date": "2026-04-02", "name": "Legs", "requestId": "sides", "exercises": [
+        {"name": "Bulgarian split squat", "sets": [{"reps": 10, "repsRight": 8, "weight": 20}]}]}
+    assert client.post("workouts", json=body).status_code == 200
+    assert client.get("daily", params={"date": "2026-04-02"}).json()["volume"] == 360

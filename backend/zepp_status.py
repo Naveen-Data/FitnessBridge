@@ -37,6 +37,7 @@ def summary(conn):
     return {
         "routes": True,  # this server accepts GPS routes on workouts
         "splits": True,  # and time, heart rate and climb on each point
+        "sides": True,  # and separate right-side reps on a set
         "ok": not failed,
         "message": first["error"] if first else None,
         "since": first["since"] if first else None,
