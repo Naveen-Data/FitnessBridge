@@ -691,13 +691,14 @@ def test_timed_log_and_zepp_copy_become_one_workout(client):
     zepp = {"date": day, "name": "Zepp workout", "activityType": "custom", "source": "zepp",
             "sourceId": "900", "startedAt": day + "T10:00:00+00:00", "duration": 50}
     logged = {"date": day, "name": "Push", "sourceId": "fb-1", "startedAt": day + "T10:04:00+00:00",
-              "duration": 44, "exercises": [{"name": "Bench press", "sets": [
+              "duration": 44, "route": [[12.97, 77.59], [12.971, 77.591]], "exercises": [{"name": "Bench press", "sets": [
                   {"reps": 8, "weight": 60, "workSeconds": 45, "restSeconds": 90}]}]}
     for body in (zepp, logged):
         assert client.post("workouts", json=body).status_code == 200
     (only,) = client.get("workouts", params={"date": day}).json()
     assert (only["name"], only["sources"]) == ("Push", ["zepp", "fitnessbridge"])
     assert only["exercises"][0]["sets"][0]["restSeconds"] == 90
+    assert len(only["route"]) == 2
 
 
 def test_zepp_chart_range(client):

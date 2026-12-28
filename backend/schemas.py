@@ -180,6 +180,10 @@ class Workout(LogEntry):
         default_factory=dict, max_length=40
     )
     notes: str | None = Field(None, max_length=2000)
+    # GPS track as [latitude, longitude] points.
+    route: list[tuple[Annotated[float, Field(ge=-90, le=90)], Annotated[float, Field(ge=-180, le=180)]]] = Field(
+        default_factory=list, max_length=500
+    )
 
     @model_validator(mode="after")
     def validate_source_id(self):

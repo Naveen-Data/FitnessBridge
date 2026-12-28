@@ -29,7 +29,7 @@ def _combine_workout_records(records):
         next((row for row in records if row.get("exercises")), None),
     )
     combined["exercises"] = exercise_record.get("exercises", []) if exercise_record else []
-    for field in ("startedAt", "duration", "split", "workoutDay", "muscleGroups", "notes"):
+    for field in ("startedAt", "route", "duration", "split", "workoutDay", "muscleGroups", "notes"):
         if combined.get(field) in (None, "", []):
             combined[field] = next(
                 (row.get(field) for row in records if row.get(field) not in (None, "", [])),
