@@ -152,6 +152,8 @@ class Weight(LogEntry):
 
 class Lift(Model):
     reps: int = Field(ge=1, le=1000)
+    # One-sided exercises: reps is the left side and this is the right.
+    repsRight: int | None = Field(None, ge=0, le=1000)
     weight: float = Field(ge=0, le=2000)
     setType: Literal["normal", "warm_up", "drop_set", "failure"] = "normal"
     workSeconds: int | None = Field(None, ge=0, le=86400)

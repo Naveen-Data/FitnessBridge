@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
 import db
@@ -60,17 +60,10 @@ def _usda_profile(food):
         if key and value is not None:
             values[key] = value
 
-    # FDC branded foods are expressed per labeled serving. Convert only when
-    # that serving has an explicit gram weight; other datasets are per 100 g.
-    serving_g = _number(food.get("servingSize"))
+    # FDC search results are already per 100 g, branded foods included.
     unit = str(food.get("servingSizeUnit") or "").lower()
-    basis = "per_100g"
-    if food.get("dataType") == "Branded":
-        if serving_g and unit in {"g", "gram", "grams"}:
-            values = {key: value * 100 / serving_g for key, value in values.items()}
-        else:
-            return None, None, "per_serving"
-    return _profile(**values), serving_g, basis
+    serving_g = _number(food.get("servingSize")) if unit in {"g", "grm", "gram", "grams"} else None
+    return _profile(**values), serving_g, "per_100g"
 
 
 def search_usda(query, api_key):
@@ -88,7 +81,7 @@ def search_usda(query, api_key):
         name = str(food.get("description") or "").strip()
         source_id = str(food.get("fdcId") or "")
         profile, serving_g, basis = _usda_profile(food)
-        if not name or not source_id or profile is None:
+        if not name or not source_id:
             continue
         results.append({
             "provider": "usda",
@@ -111,14 +104,17 @@ def _off_profile(nutrients):
         "fatG": _number(nutrients.get("fat_100g")),
         "fiberG": _number(nutrients.get("fiber_100g")),
     }
-    sodium = _number(nutrients.get("sodium_100g"))
-    micros = {
-        "sodiumMg": sodium * 1000 if sodium is not None else None,
-        "calciumMg": _number(nutrients.get("calcium_100g")),
-        "ironMg": _number(nutrients.get("iron_100g")),
-        "vitaminCMg": _number(nutrients.get("vitamin-c_100g")),
-        "folateMcg": _number(nutrients.get("folates_100g")),
-    }
+    # Open Food Facts reports every mass in grams.
+    micros = {}
+    for key, field, scale in (
+        ("sodiumMg", "sodium_100g", 1000),
+        ("calciumMg", "calcium_100g", 1000),
+        ("ironMg", "iron_100g", 1000),
+        ("vitaminCMg", "vitamin-c_100g", 1000),
+        ("folateMcg", "folates_100g", 1_000_000),
+    ):
+        grams = _number(nutrients.get(field))
+        micros[key] = round(grams * scale, 4) if grams is not None else None
     return _profile(**values, **micros)
 
 
@@ -191,7 +187,7 @@ def _search_local(conn, query):
     rows = conn.execute(
         select(db.nutrition_content).where(
             db.nutrition_content.c["Dish Name"].ilike(pattern, escape="\\")
-        ).limit(10)
+        ).order_by(func.length(db.nutrition_content.c["Dish Name"])).limit(10)
     ).mappings()
     results = []
     for index, row in enumerate(rows):
@@ -268,7 +264,8 @@ def search(query):
     with db.engine.connect() as conn:
         local = _search_local(conn, query)
         cached = _search_cached(conn, query)
-        if local or cached:
+        # One word such as "egg" is in many dish names without being any of them: ask the databases too.
+        if (local and " " in query) or any(item["provider"] != "custom" for item in cached):
             return [*local, *cached]
 
     api_key = os.getenv("USDA_FDC_API_KEY") or os.getenv("USDA_API_KEY")
@@ -286,7 +283,7 @@ def search(query):
     for result in providers:
         unique[(result["provider"], result["sourceId"])] = result
     with db.engine.begin() as conn:
-        return [_cache(conn, result) for result in unique.values()]
+        return [*local, *cached, *(_cache(conn, result) for result in unique.values())]
 
 
 def save_custom(conn, item):
