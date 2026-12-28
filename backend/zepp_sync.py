@@ -11,9 +11,13 @@ import db
 import schemas as s
 from analytics import sleep_bounds
 from workouts import save_workout
+from zepp_status import tracked
 
 # Zepp sport codes; anything else is shown as a generic Zepp workout.
 SPORTS = {1: ("Running", "running"), 9: ("Cycling", "cycling"), 52: ("Strength training", "strength")}
+
+
+AUTH_FAILED = "Zepp sign-in failed: the auth token has likely expired. Update ZEPP_TOKEN on the server."
 
 
 def _replace_daily_log(conn, kind, day, data):
@@ -22,6 +26,7 @@ def _replace_daily_log(conn, kind, day, data):
         conn.execute(db.logs.insert().values(kind=kind, date=day, data=data))
 
 
+@tracked("charts")
 def import_chart_range(start: date, end: date):
     token, user = os.getenv("ZEPP_TOKEN"), os.getenv("ZEPP_USER_ID")
     if not token or not user:
@@ -34,7 +39,7 @@ def import_chart_range(start: date, end: date):
         try:
             return call()
         except ZeppAuthError:
-            raise HTTPException(502, "Check Zepp credentials") from None
+            raise HTTPException(502, AUTH_FAILED) from None
         except (ZeppAPIError, ZeppDecodeError, OSError, ValueError, KeyError):
             failed.append(name)
             return []
@@ -80,21 +85,26 @@ def import_chart_range(start: date, end: date):
                 optimal_min=record.get("wtlSumOptimalMin"),
                 optimal_max=record.get("wtlSumOptimalMax"),
             )
-    hrv_rows = {}
+    recovery_rows = {}
     for record in sorted(readiness, key=lambda item: item.get("timestamp") or 0):
-        stamp, value = record.get("timestamp"), (record.get("value") or {}).get("sleepHRV")
-        # 255 is Zepp's "not measured".
-        if not isinstance(stamp, (int, float)) or type(value) is not int or not 0 < value < 255:
+        stamp, values = record.get("timestamp"), record.get("value") or {}
+        if not isinstance(stamp, (int, float)):
             continue
         measured = datetime.fromtimestamp(stamp / 1000).astimezone()
-        if start <= measured.date() <= end:
-            hrv_rows[measured.date()] = {
-                "metric": "hrv",
-                "uuid": uuid5(NAMESPACE_URL, f"zepp:{measured.date()}:sleepHRV"),
+        if not start <= measured.date() <= end:
+            continue
+        for metric, key, unit in (("hrv", "sleepHRV", "ms"), ("restingHeartRate", "sleepRHR", "bpm")):
+            value = values.get(key)
+            # 255 is Zepp's "not measured".
+            if type(value) is not int or not 0 < value < 255:
+                continue
+            recovery_rows[metric, measured.date()] = {
+                "metric": metric,
+                "uuid": uuid5(NAMESPACE_URL, f"zepp:{measured.date()}:{key}"),
                 "start": measured,
                 "end": measured,
                 "source": "Zepp Cloud",
-                "unit": "ms",
+                "unit": unit,
                 "value": value,
             }
     with db.engine.begin() as conn:
@@ -107,13 +117,13 @@ def import_chart_range(start: date, end: date):
                 db.logs.c.kind == "zepp_training_load", db.logs.c.date == day
             )).first()
             _replace_daily_log(conn, "zepp_training_load", day, {**(previous.data if previous else {}), **record})
-        db.upsert_samples(conn, list(hrv_rows.values()))
+        db.upsert_samples(conn, list(recovery_rows.values()))
         workouts = _import_workouts(conn, sports, start, end)
         conn.execute(db.summaries.delete())
     return {
         "stressDays": sum(bool(items) for items in stress_by_day.values()),
         "trainingLoadDays": len(load_by_day),
-        "hrvDays": len(hrv_rows),
+        "hrvDays": sum(metric == "hrv" for metric, _ in recovery_rows),
         "workouts": workouts,
         "failed": failed,
     }
@@ -151,6 +161,7 @@ def _import_workouts(conn, sports, start, end):
     return added
 
 
+@tracked("steps")
 def import_steps(day: date):
     token = os.getenv("ZEPP_TOKEN")
     user = os.getenv("ZEPP_USER_ID")
@@ -160,7 +171,7 @@ def import_steps(day: date):
         client = ZeppClient(token, user, os.getenv("ZEPP_BASE_URL", "https://api-mifit-us2.zepp.com"))
         result = client.get_steps(day.isoformat())
     except ZeppAuthError:
-        raise HTTPException(502, "Check Zepp credentials") from None
+        raise HTTPException(502, AUTH_FAILED) from None
     except (ZeppAPIError, ZeppDecodeError, OSError, ValueError):
         raise HTTPException(502, "Zepp request failed") from None
     if not result:
@@ -183,6 +194,7 @@ def import_steps(day: date):
     return {"imported": True, "steps": steps}
 
 
+@tracked("recovery")
 def import_recovery(day: date, timezone: str = "UTC"):
     token, user = os.getenv("ZEPP_TOKEN"), os.getenv("ZEPP_USER_ID")
     if not token or not user:
@@ -192,7 +204,7 @@ def import_recovery(day: date, timezone: str = "UTC"):
         readings = client.get_heart_rate(day.isoformat())
         sleep = client.get_sleep(day.isoformat()) or {}
     except ZeppAuthError:
-        raise HTTPException(502, "Check Zepp credentials") from None
+        raise HTTPException(502, AUTH_FAILED) from None
     except (ZeppAPIError, ZeppDecodeError, OSError, ValueError):
         raise HTTPException(502, "Zepp request failed") from None
 
@@ -289,17 +301,16 @@ def import_recovery(day: date, timezone: str = "UTC"):
         db.upsert_samples(conn, heart_rows)
         if sleep_rows:
             sleep_rows = list({row["start"]: row for row in sleep_rows}.values())
-            # Remove only stale Zepp rows whose actual UUID belongs to the
-            # requested wake session. The 6 PM window also contains the prior
-            # night's sessions, which must remain intact.
-            session_ids = [row["uuid"] for row in sleep_rows]
+            # A revised night moves stage boundaries, so replace every Zepp row around
+            # this session. The margin covers an earlier wake; nothing ending before onset is
+            # touched, so a nap just before bed survives.
+            margin = timedelta(hours=1)
             conn.execute(
                 db.samples.delete().where(
                     db.samples.c.metric == "sleep",
                     db.samples.c.source == "Zepp Cloud",
-                    db.samples.c.start >= sleep_start,
-                    db.samples.c.start < sleep_end,
-                    db.samples.c.uuid.in_(session_ids),
+                    db.samples.c.start < wake + margin,
+                    db.samples.c.end > onset,
                 )
             )
             db.upsert_samples(conn, sleep_rows)

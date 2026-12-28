@@ -29,13 +29,25 @@ def _combine_workout_records(records):
         next((row for row in records if row.get("exercises")), None),
     )
     combined["exercises"] = exercise_record.get("exercises", []) if exercise_record else []
-    for field in ("duration", "split", "workoutDay", "muscleGroups", "notes"):
+    for field in ("startedAt", "duration", "split", "workoutDay", "muscleGroups", "notes"):
         if combined.get(field) in (None, "", []):
             combined[field] = next(
                 (row.get(field) for row in records if row.get(field) not in (None, "", [])),
                 combined.get(field),
             )
     return combined
+
+
+def _same_time(data, other):
+    """Two timed records share more than half of the shorter one."""
+    if not all(row.get("startedAt") and row.get("duration") for row in (data, other)):
+        return False
+    spans = []
+    for row in (data, other):
+        start = datetime.fromisoformat(row["startedAt"])
+        spans.append((start, start + timedelta(minutes=row["duration"])))
+    (start, end), (other_start, other_end) = spans
+    return min(end, other_end) - max(start, other_start) > min(end - start, other_end - other_start) / 2
 
 
 def save_workout(conn, item):
@@ -78,10 +90,16 @@ def save_workout(conn, item):
         if row.date != item.date:
             continue
         existing = row.data
-        if existing.get("activityType", "strength") != item.activityType:
-            continue
         records = existing.get("sourceRecords") or _workout_sources(existing)
         existing_sources = {record.get("source", "fitnessbridge") for record in records}
+        # A logged session and a synced one at the same time are the same workout,
+        # whatever sport Zepp called it.
+        logged = item.source == "fitnessbridge"
+        if logged != ("fitnessbridge" in existing_sources) and _same_time(data, existing):
+            candidates.append((row, records))
+            continue
+        if existing.get("activityType", "strength") != item.activityType:
+            continue
         # Never guess across repeated sessions of the same activity. A merge is
         # possible only when the existing session came from another source.
         if item.startedAt and existing.get("startedAt"):
@@ -90,6 +108,10 @@ def save_workout(conn, item):
                 continue
         if item.source not in existing_sources:
             candidates.append((row, records))
+
+    # A logged session matching several synced ones joins the longest.
+    if len(candidates) > 1 and item.source == "fitnessbridge":
+        candidates = [max(candidates, key=lambda found: found[0].data.get("duration") or 0)]
 
     if len(candidates) == 1:
         row, records = candidates[0]

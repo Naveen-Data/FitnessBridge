@@ -153,6 +153,8 @@ class Lift(Model):
     reps: int = Field(ge=1, le=1000)
     weight: float = Field(ge=0, le=2000)
     setType: Literal["normal", "warm_up", "drop_set", "failure"] = "normal"
+    workSeconds: int | None = Field(None, ge=0, le=86400)
+    restSeconds: int | None = Field(None, ge=0, le=86400)
 
 
 class Exercise(Model):

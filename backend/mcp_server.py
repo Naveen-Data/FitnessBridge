@@ -97,6 +97,7 @@ def create_mcp_app(api_token: str):
         time_zone: str = "UTC",
         limit: int = MAX_SAMPLE_LIMIT,
     ) -> list[dict[str, Any]]:
+        """Raw rows from every source, which overlap: do not sum them. Use the daily summary for totals."""
         if metric not in METRICS:
             raise ValueError("Unknown metric")
         start, end = _date_window(start_date, end_date)

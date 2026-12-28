@@ -4,6 +4,7 @@ from statistics import mean
 
 from sqlalchemy import select
 
+import zepp_status
 from db import goals, logs, samples, summaries
 
 
@@ -71,7 +72,7 @@ def sleep_by_day(rows, tz):
         yield day, sources[min(sources, key=rank)]
 
 
-def aggregate(rows, start, end, day=None, tz=None):
+def aggregate(rows, start, end, day=None, tz=None, zepp_down=False):
     groups = defaultdict(list)
     for r in rows:
         groups[r.metric].append(r)
@@ -84,9 +85,12 @@ def aggregate(rows, start, end, day=None, tz=None):
                 source_counts[point.source] += 1
             def source_rank(source, metric=key, counts=source_counts):
                 lowered = source.lower()
-                preferred = "helio" in lowered if metric == "heartRate" else "health" in lowered or "apple" in lowered
-                zepp_hrv = metric == "hrv" and source == "Zepp Cloud"
-                return (not zepp_hrv, not preferred, -counts[source], source.lower())
+                strap = metric == "heartRate" and "helio" in lowered
+                preferred = "health" in lowered or "apple" in lowered
+                # While Zepp is failing its heart rate goes stale, so Apple Health goes first.
+                # HRV and resting heart rate are one morning value and stay valid.
+                stale = zepp_down and metric == "heartRate"
+                return (not strap, (source == "Zepp Cloud") == stale, not preferred, -counts[source], source.lower())
             selected_source = min(source_counts, key=source_rank)
             points = [point for point in points if point.source == selected_source]
         if key == "hrv" and points:
@@ -138,7 +142,8 @@ def daily(conn, day, tz):
             | ((samples.c.metric != "sleep") & (samples.c.start < end) & (samples.c.end >= start))
         )
     )
-    data = aggregate(rows, start, end, day, tz)
+    zepp_down = zepp_status.stale(conn, day, tz)
+    data = aggregate(rows, start, end, day, tz, zepp_down)
     data["date"] = day.isoformat()
     items = conn.execute(
         select(logs).where(logs.c.date == day).order_by(logs.c.id)
@@ -156,10 +161,12 @@ def daily(conn, day, tz):
     volume = []
     for item in items:
         if item.kind == "zepp_steps":
-            data["steps"] = item.data["steps"]
-            data["stepsSource"] = "zepp"
-            if item.data.get("calories") is not None:
-                data["activeCalories"] = item.data["calories"]
+            # A zero usually means the band has not synced: keep other sources.
+            if data["steps"] is None or (item.data["steps"] and not zepp_down):
+                data["steps"] = item.data["steps"]
+                data["stepsSource"] = "zepp"
+            if data["activeCalories"] is None or (item.data.get("calories") and not zepp_down):
+                data["activeCalories"] = item.data.get("calories")
         if item.kind == "weights":
             data["weight"] = item.data["weight"]
         if item.kind == "workouts":

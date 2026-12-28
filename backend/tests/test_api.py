@@ -538,7 +538,7 @@ def test_zepp_range_imports_hrv_load_and_workouts_once(client, monkeypatch):
     stamp = int(datetime.fromisoformat(day + "T12:00:00+00:00").timestamp())
 
     def events(self, kind, sub, start, end, limit=200):
-        value = {"sleepHRV": 57} if kind == "readiness" else {"atl": 50, "ctl": 36, "tsb": -14}
+        value = {"sleepHRV": 57, "sleepRHR": 60} if kind == "readiness" else {"atl": 50, "ctl": 36, "tsb": -14}
         return [{"timestamp": stamp * 1000, "value": value}]
 
     def request(self, method, path, **kwargs):
@@ -553,6 +553,13 @@ def test_zepp_range_imports_hrv_load_and_workouts_once(client, monkeypatch):
     monkeypatch.setattr(ZeppClient, "get_steps", lambda self, d: {"date": d, "total_steps": 5347, "calories": 593})
 
     sync(client, "hrv", [sample("com.apple.health", metric="hrv", unit="ms", value=40)])
+    sync(client, "restingHeartRate", [sample("com.apple.health", metric="restingHeartRate", unit="bpm", value=48)])
+    sync(client, "heartRate", [sample("com.apple.health", metric="heartRate", unit="bpm", value=99)])
+    with db.engine.begin() as conn:
+        db.upsert_samples(conn, [{
+            "metric": "heartRate", "uuid": uuid4(), "source": "Zepp Cloud", "unit": "bpm", "value": 70,
+            "start": datetime.fromisoformat(day + "T12:00:00+00:00"), "end": datetime.fromisoformat(day + "T12:00:00+00:00"),
+        }])
     import zepp_sync
 
     first = zepp_sync.import_chart_range(date.fromisoformat(day), date.fromisoformat(day))
@@ -560,6 +567,7 @@ def test_zepp_range_imports_hrv_load_and_workouts_once(client, monkeypatch):
     assert client.post("zepp/sync", params={"date": day}).status_code == 200
     data = client.get("daily", params={"date": day}).json()
     assert (data["hrv"], data["steps"], data["activeCalories"]) == (57, 5347, 593)
+    assert (data["restingHeartRate"], data["heartRate"]) == (60, 70)
     load = client.get("zepp/charts", params={"fromDate": day, "toDate": day}).json()[0]
     assert (load["atl"], load["weekly_load"]) == (50, 289)
 
@@ -576,6 +584,120 @@ def test_zepp_range_imports_hrv_load_and_workouts_once(client, monkeypatch):
     load = client.get("zepp/charts", params={"fromDate": day, "toDate": day}).json()[0]
     assert load["atl"] == 50
     assert zepp_sync.import_chart_range(date.fromisoformat(day), date.fromisoformat(day))["workouts"] == 0
+
+
+def test_cross_source_workouts_show_once(client):
+    import zepp_sync
+
+    def zepp(on, hour, minutes, kind):
+        started = datetime.fromisoformat(f"{on}T{hour:02}:00:00+00:00")
+        session = {"trackid": str(int(started.timestamp())), "run_time": str(minutes * 60), "type": kind}
+        with db.engine.begin() as conn:
+            zepp_sync._import_workouts(conn, [session], date(2026, 1, 1), date(2026, 12, 31))
+
+    def apple(on, name):
+        row = sample("com.apple.health", metric="workout", unit="min", value=60, workout=name)
+        row.update(start=on + "T18:00:00+00:00", end=on + "T19:00:00+00:00")
+        sync(client, "workout", [row])
+
+    def manual(on):
+        body = {"date": on, "name": "Mine", "activityType": "strength", "requestId": on}
+        assert client.post("workouts", json=body).status_code == 200
+
+    def shown(on):
+        return [w["sources"] for w in client.get("workouts", params={"date": on}).json()]
+
+    zepp("2026-03-03", 18, 60, 223)
+    apple("2026-03-03", "Workout #3000")
+    assert shown("2026-03-03") == [["zepp"]]
+
+    manual("2026-03-04")
+    apple("2026-03-04", "Strength training")
+    assert shown("2026-03-04") == [["fitnessbridge", "apple_health"]]
+
+    zepp("2026-03-05", 9, 20, 52)
+    zepp("2026-03-05", 15, 50, 52)
+    manual("2026-03-05")
+    assert sorted(map(len, shown("2026-03-05"))) == [1, 2]
+    assert all(w.get("startedAt") for w in client.get("workouts", params={"date": "2026-03-05"}).json())
+
+    # A 15 minute Zepp session must not hide an hour of Apple strength work.
+    zepp("2026-03-06", 18, 15, 52)
+    apple("2026-03-06", "Strength training")
+    assert len(shown("2026-03-06")) == 2
+
+
+def test_zepp_sleep_revision_and_zero_steps(client, monkeypatch):
+    from zepp_export.client import ZeppClient
+
+    monkeypatch.setenv("ZEPP_TOKEN", "test")
+    monkeypatch.setenv("ZEPP_USER_ID", "test")
+    night = {"start": day + "T00:00:00+00:00", "end": day + "T07:00:00+00:00", "fetched_from": day}
+    monkeypatch.setattr(ZeppClient, "get_heart_rate", lambda self, on: [])
+    monkeypatch.setattr(ZeppClient, "get_sleep", lambda self, on: night)
+    nap = sample("Zepp Cloud", metric="sleep", unit="min", stage="core")
+    nap.update(start="2026-03-07T22:30:00+00:00", end="2026-03-07T23:30:00+00:00")
+    sync(client, "sleep", [nap])
+    for stages in (
+        [(0, 99, "light"), (100, 419, "light")],
+        [(0, 119, "light"), (120, 179, "awake"), (180, 419, "light")],
+    ):
+        night["stages"] = [{"start_minute": a, "end_minute": b, "stage": c} for a, b, c in stages]
+        assert client.post("zepp/recovery", params={"date": day}).status_code == 200
+    assert client.get("daily", params={"date": day}).json()["sleep"] == 420  # night 360 + nap 60
+
+    walk = sample("com.apple.health", metric="steps", unit="count", value=900)
+    sync(client, "steps", [walk])
+    monkeypatch.setattr(ZeppClient, "get_steps", lambda self, on: {"date": on, "total_steps": 0, "calories": 0})
+    assert client.post("zepp/sync", params={"date": day}).status_code == 200
+    assert client.get("daily", params={"date": day}).json()["steps"] == 900
+
+
+def test_zepp_failure_is_reported_and_apple_takes_over(client, monkeypatch):
+    from zepp_export.client import ZeppClient
+    from zepp_export.exceptions import ZeppAuthError
+
+    monkeypatch.setenv("ZEPP_TOKEN", "test")
+    monkeypatch.setenv("ZEPP_USER_ID", "test")
+    today = date.today().isoformat()
+    walk = sample("com.apple.health", metric="steps", unit="count", value=900)
+    walk.update(start=today + "T06:00:00+00:00", end=today + "T07:00:00+00:00")
+    sync(client, "steps", [walk])
+    noon = datetime.fromisoformat(today + "T06:00:00+00:00")
+    with db.engine.begin() as conn:
+        db.upsert_samples(conn, [
+            {"metric": "heartRate", "uuid": uuid4(), "source": source, "unit": "bpm", "value": value, "start": noon, "end": noon}
+            for source, value in (("Zepp Cloud", 70), ("com.apple.health", 99))
+        ])
+    assert client.get("daily", params={"date": today}).json()["heartRate"] == 70
+    monkeypatch.setattr(ZeppClient, "get_steps", lambda self, on: {"date": on, "total_steps": 500})
+    assert client.post("zepp/sync", params={"date": today}).status_code == 200
+    assert client.get("daily", params={"date": today}).json()["steps"] == 500
+    assert client.get("zepp/status").json()["ok"] is True
+
+    def expired(self, on):
+        raise ZeppAuthError("401")
+
+    monkeypatch.setattr(ZeppClient, "get_steps", expired)
+    assert client.post("zepp/sync", params={"date": today}).status_code == 502
+    status = client.get("zepp/status").json()
+    assert status["ok"] is False and "token" in status["message"]
+    data = client.get("daily", params={"date": today}).json()
+    assert (data["steps"], data["heartRate"]) == (900, 99)
+
+
+def test_timed_log_and_zepp_copy_become_one_workout(client):
+    day = "2026-04-04"
+    zepp = {"date": day, "name": "Zepp workout", "activityType": "custom", "source": "zepp",
+            "sourceId": "900", "startedAt": day + "T10:00:00+00:00", "duration": 50}
+    logged = {"date": day, "name": "Push", "sourceId": "fb-1", "startedAt": day + "T10:04:00+00:00",
+              "duration": 44, "exercises": [{"name": "Bench press", "sets": [
+                  {"reps": 8, "weight": 60, "workSeconds": 45, "restSeconds": 90}]}]}
+    for body in (zepp, logged):
+        assert client.post("workouts", json=body).status_code == 200
+    (only,) = client.get("workouts", params={"date": day}).json()
+    assert (only["name"], only["sources"]) == ("Push", ["zepp", "fitnessbridge"])
+    assert only["exercises"][0]["sets"][0]["restSeconds"] == 90
 
 
 def test_zepp_chart_range(client):
