@@ -483,13 +483,63 @@ def coach_data(timeZone):
         return data, targets(conn)
 
 
+def _saved(item, title, reply):
+    """Keep a question and its answer under the conversation it belongs to."""
+    if item.chatId:
+        with db.engine.begin() as conn:
+            conn.execute(db.logs.insert().values(
+                kind="chat", date=datetime.now(ZoneInfo(item.timeZone)).date(),
+                data={"chat": str(item.chatId), "title": title, "reply": reply},
+            ))
+    return reply
+
+
 @api.post("/reports")
 def reports(item: s.Report):
-    return report(*coach_data(item.timeZone), item.period)
+    title = "Weekly review" if item.period == "weekly" else "Daily report"
+    return _saved(item, title, report(*coach_data(item.timeZone), item.period))
 
 
 @api.post("/chat")
 def chat(item: s.Chat):
+    return _saved(item, item.message, _answer(item))
+
+
+@api.get("/chats")
+def chats(conn=connection):
+    """Every saved conversation, the last used first, named after its first question."""
+    found = {}
+    # ponytail: reads one short line per question ever asked; group in SQL if that reaches many thousands
+    for row in conn.execute(select(
+        db.logs.c.date, db.logs.c.data["chat"].astext.label("id"), db.logs.c.data["title"].astext.label("title"),
+    ).where(db.logs.c.kind == "chat").order_by(db.logs.c.id.desc())):
+        found.setdefault(row.id, {"id": row.id, "date": row.date, "questions": 0})
+        found[row.id]["title"] = row.title
+        found[row.id]["questions"] += 1
+    return list(found.values())
+
+
+def _one_chat(ident):
+    return db.logs.c.kind == "chat", db.logs.c.data["chat"].astext == str(ident)
+
+
+@api.get("/chats/{ident}")
+def one_chat(ident: UUID, conn=connection):
+    """The newest question first, as the app shows them."""
+    rows = conn.scalars(select(db.logs.c.data).where(*_one_chat(ident)).order_by(db.logs.c.id.desc())).all()
+    if not rows:
+        raise HTTPException(404, "Chat not found")
+    return [{"title": row["title"], "reply": row["reply"]} for row in rows]
+
+
+@api.delete("/chats/{ident}")
+def delete_chat(ident: UUID, conn=connection):
+    if not conn.execute(db.logs.delete().where(*_one_chat(ident))).rowcount:
+        raise HTTPException(404, "Chat not found")
+    return {"id": ident, "deleted": True}
+
+
+def _answer(item):
     notice = None
     if ai.enabled():
         try:

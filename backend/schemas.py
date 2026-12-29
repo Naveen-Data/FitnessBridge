@@ -266,6 +266,7 @@ class ZeppLogin(Model):
 class Report(Model):
     timeZone: Zone = "UTC"
     period: Literal["daily", "weekly"] = "daily"
+    chatId: UUID | None = None
 
 
 class Turn(Model):
@@ -277,3 +278,4 @@ class Chat(Model):
     timeZone: Zone = "UTC"
     message: str = Field(min_length=1, max_length=1000)
     history: list[Turn] = Field(default_factory=list, max_length=6)
+    chatId: UUID | None = None  # the conversation to save it under; older apps send none

@@ -1449,6 +1449,8 @@ def test_backup_brings_back_what_was_typed_and_not_the_zepp_login(client):
     client.post("nutrition/foods", json={"name": "Chikki", "barcode": "3017620422003", "nutrientsPer100g": {"caloriesKcal": 480.25}})
     client.post("workouts", json={"date": day, "name": "Legs", "startedAt": day + "T10:00:00Z", "duration": 45,
                                   "exercises": [{"name": "Squat", "sets": [{"reps": 5, "weight": 82.5}]}]})
+    chat = str(uuid4())
+    client.post("chat", json={"message": "How am I doing?", "chatId": chat})
     sync(client, "weight", [sample(metric="weight", unit="kg", value=81.35)])
     sync(client, "heartRate", [sample(metric="heartRate", unit="bpm", value=61)])
     with db.engine.begin() as conn:
@@ -1457,11 +1459,11 @@ def test_backup_brings_back_what_was_typed_and_not_the_zepp_login(client):
         conn.execute(db.nutrition_content.insert().values({"Dish Name": "Poha", "Folate (µg)": 1.1}))
 
     def seen():
-        rows = [client.get(path).json() for path in ("goals", "nutrition", "workouts", "weights", "nutrition/barcode/3017620422003")]
+        rows = [client.get(path).json() for path in ("goals", "nutrition", "workouts", "weights", "nutrition/barcode/3017620422003", "chats", "chats/" + chat)]
         return json.loads(json.dumps(rows), object_hook=lambda item: {key: value for key, value in item.items() if key != "id"})
 
     before, (copy, counts) = seen(), backup.make()
-    assert counts == {"logs": 3, "goals": 1, "nutrition_food": 1, "indian_food_nutrition_processed": 1, "samples": 1}
+    assert counts == {"logs": 4, "goals": 1, "nutrition_food": 1, "indian_food_nutrition_processed": 1, "samples": 1}
     with pytest.raises(SystemExit):
         backup.restore(copy)  # there is something here to lose
     assert seen() == before
@@ -1474,7 +1476,7 @@ def test_backup_brings_back_what_was_typed_and_not_the_zepp_login(client):
     assert seen() == before
     assert backup.make()[1] == counts
     with db.engine.connect() as conn:
-        assert set(conn.scalars(select(db.logs.c.kind))) == {"nutrition", "workouts", "zepp_deleted", "zepp_steps"}
+        assert set(conn.scalars(select(db.logs.c.kind))) == {"nutrition", "workouts", "chat", "zepp_deleted", "zepp_steps"}
     assert client.post("nutrition", json=meal).status_code == 200  # new entries still get a free number
 
 
@@ -1570,3 +1572,26 @@ def test_workout_review_is_explained_once_and_reaches_the_coach(client, monkeypa
     client.post("chat", json={"message": "How was my workout?"})
     found = json.loads(sent[-1]["input"][-1]["output"])
     assert found[0]["workout"] == "Gym" and "To improve" in [part["title"] for part in found[0]["sections"]]
+
+
+def test_chats_are_saved_listed_and_deleted(client, monkeypatch):
+    first, second = str(uuid4()), str(uuid4())
+    fake_ai(monkeypatch, said("Slept well."), said("Eat more."), 429, said("Not kept."))
+    client.post("chat", json={"message": "How did I sleep?", "chatId": first})
+    client.post("chat", json={"message": "And food?", "chatId": second})
+    failed = client.post("chat", json={"message": "Again?", "chatId": first}).json()
+    client.post("chat", json={"message": "From an older app"})
+    monkeypatch.delenv("COACH_KEY")
+    weekly = client.post("reports", json={"period": "weekly", "chatId": second}).json()
+
+    found = client.get("chats").json()
+    assert [(chat["id"], chat["title"], chat["questions"]) for chat in found] == [(second, "And food?", 2), (first, "How did I sleep?", 2)]
+    assert client.get("chats/" + first).json() == [
+        {"title": "Again?", "reply": failed},
+        {"title": "How did I sleep?", "reply": {"text": "Slept well.", "advice": "Slept well.", "sections": []}},
+    ]
+    assert client.get("chats/" + second).json()[0] == {"title": "Weekly review", "reply": weekly}
+    assert client.delete("chats/" + first).status_code == 200
+    assert client.delete("chats/" + first).status_code == client.get("chats/" + first).status_code == 404
+    assert [chat["id"] for chat in client.get("chats").json()] == [second]
+    assert client.get("chats/not-an-id").status_code == 422
