@@ -116,7 +116,7 @@ Two containers run there:
 
 With `OCI_BACKUP_BUCKET` set, a compressed copy goes to Object Storage once a day and after each restart. A failed backup is tried again after 10 minutes.
 
-- **Included:** meals, workouts, weights, goals, saved foods, the Indian food table, and weight and workout records from Apple Health.
+- **Included:** meals, workouts, weights, goals, coach chats, saved foods, the Indian food table, and weight and workout records from Apple Health.
 - **Left out:** what Zepp can send again, the AI usage count and the saved Zepp login.
 
 The server signs in as itself, so there is no key to store. Put the VM in a dynamic group and allow it only to create objects, so that nobody who gets into the server can read or delete older copies:
@@ -131,7 +131,7 @@ To restore, download a copy in the Oracle console, put it on the VM and run this
 docker exec -i fitnessbridge-api-1 python backup.py restore 90 < copy.json.gz
 ```
 
-A restore is all or nothing. It refuses to run if the database already has goals, meals, weights or app workouts.
+A restore is all or nothing. It refuses to run if the database already has goals, meals, weights, coach chats or app workouts.
 
 The dumps that `deploy/oci.sh` saves in `~/fitnessbridge/backups` cover the whole database, but they are on the same VM.
 
@@ -161,6 +161,8 @@ When AI is on, OpenAI (or the address in `COACH_URL`) receives:
 - the text and photos you send for logging, with names of foods and exercises you use often
 
 Use stops for the day at 200,000 tokens and starts again at midnight UTC. The app shows how much is used.
+
+Conversations with the coach are saved in the database until you delete them in the app. A deleted chat stays in backups made before that, and in Langfuse. The coach itself sees only the last six turns of the open conversation.
 
 If Langfuse is set up, it receives the same questions, looked-up figures and answers, with photos replaced by a note of their size.
 

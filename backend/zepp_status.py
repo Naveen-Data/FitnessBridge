@@ -45,6 +45,7 @@ def summary(conn):
         "ai": ai.enabled(),  # and reads label photos and answers with a conversation
         "spoken": ai.enabled(),  # and turns a spoken sentence into foods
         "capture": ai.enabled(),  # and reads a meal or a workout from speech or photos
+        "chats": True,  # and saves conversations with the coach
         "review": True,  # and reviews a finished strength workout
         "login": True,  # and takes a new Zepp token from the app
         "ok": not failed,
