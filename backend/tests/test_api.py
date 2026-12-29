@@ -161,6 +161,54 @@ def test_coach_survives_bad_tool_calls_and_never_loops_forever(client, monkeypat
     assert "limit" in client.post("reports", json={"period": "weekly"}).json()["advice"]
 
 
+def test_ai_questions_are_logged_without_photos_and_never_break_an_answer(client, monkeypatch):
+    logged = []
+    # Send at once instead of in the background, so the test can look.
+    monkeypatch.setattr("ai_log.threading.Thread", lambda target, args, daemon: type("Now", (), {"start": lambda self: target(*args)})())
+
+    def with_langfuse(status):
+        ask = httpx.post  # the stand-in for OpenAI
+
+        def post(url, **kwargs):
+            if "langfuse" not in url:
+                return ask(url, **kwargs)
+            logged.append(kwargs)
+            return httpx.Response(status, request=httpx.Request("POST", url))
+        monkeypatch.setattr("ai_log.httpx.post", post)
+
+    def steps():
+        found = logged[-1]["json"]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        return [(span, {item["key"].removeprefix("langfuse.observation."): item["value"]["stringValue"] for item in span["attributes"]}) for span in found]
+
+    fake_ai(monkeypatch, called("get_days", start_date="2026-04-01", end_date="2026-04-02"), said("Sleep more."))
+    with_langfuse(200)
+    client.post("chat", json={"message": "sleep"})
+    assert not logged  # nothing leaves until it is set up
+    monkeypatch.setenv("LANGFUSE_PROJECT_ID", "project")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-secret")
+
+    fake_ai(monkeypatch, called("get_days", start_date="2026-04-01", end_date="2026-04-02"), said("Sleep more."))
+    with_langfuse(200)
+    assert client.post("chat", json={"message": "sleep"}).json()["advice"] == "Sleep more."
+    assert [facts["type"] for _, facts in steps()] == ["generation", "tool", "generation", "agent"]
+    first, tool, second, root = steps()
+    assert root[1]["input"] == "sleep" and root[1]["output"] == "Sleep more."
+    assert all(span["parentSpanId"] == root[0]["spanId"] for span, _ in (first, tool, second)) and "parentSpanId" not in root[0]
+    assert "2026-04-01" in tool[1]["input"] and json.loads(tool[1]["output"])["days"][0] == {"date": "2026-04-01"}
+    # Each request is logged as it was when sent, not as the list became later.
+    assert "function_call_output" not in first[1]["input"] and "function_call_output" in second[1]["input"]
+    assert json.loads(first[1]["usage_details"]) == {"total": 1000}
+    assert "sk-lf-secret" not in json.dumps(logged[-1]["json"])
+
+    # An AI failure is recorded, and Langfuse being down changes nothing.
+    fake_ai(monkeypatch, 429)
+    with_langfuse(500)
+    assert "used up" in client.post("chat", json={"message": "sleep"}).json()["advice"]
+    assert steps()[-1][0]["status"]["code"] == 2 and "used up" in steps()[-1][0]["status"]["message"]
+    client.post("nutrition/label", json={"photos": ["data:image/jpeg;base64," + "A" * 4096]})
+    assert "[photo, 3 KB]" in steps()[0][1]["input"] and "AAAA" not in json.dumps(logged[-1]["json"])
+
+
 def test_coach_tools_use_corrected_days_and_shorten_long_ranges(client):
     client.post("weights", json={"date": "2026-04-01", "weight": 80, "requestId": "w"})
     client.post("nutrition", json={"date": "2026-04-02", "name": "Lunch", "mealType": "lunch", "calories": 700})

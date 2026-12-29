@@ -131,6 +131,7 @@ def comment(summary):
             "numbers and give one practical suggestion. The numbers are shown below your text, so do not list them. "
             "Use only what is given. An unlogged day is not a day without food. Do not diagnose. Plain text, no markdown.",
             [{"role": "user", "content": summary}],
+            name="Report comment",
         )
     except ai.AIError as exc:
         return str(exc)

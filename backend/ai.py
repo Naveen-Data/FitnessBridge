@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 import httpx
 from sqlalchemy import select
 
+import ai_log
 import db
 
 URL = "https://api.openai.com/v1/responses"
@@ -58,7 +59,19 @@ def _count(reply):
             conn.execute(db.logs.insert().values(kind="ai_usage", date=datetime.now(UTC).date(), data={"tokens": tokens}))
 
 
-def _post(body, timeout):
+def _post(body, timeout, record):
+    with record.step("generation", "Model", body, model=os.getenv("COACH_MODEL") or MODEL) as result:
+        reply = _request(body, timeout)
+        used = reply.get("usage") or {}
+        result["output"] = reply["output"]
+        result["usage"] = {
+            name: used[key] for name, key in (("input", "input_tokens"), ("output", "output_tokens"), ("total", "total_tokens"))
+            if type(used.get(key)) is int
+        }
+        return reply
+
+
+def _request(body, timeout):
     url = os.getenv("COACH_URL") or URL
     if not enabled() or not url.startswith("https://"):
         raise AIError("AI is not set up on the server.")
@@ -102,8 +115,14 @@ def _text(reply):
     return text
 
 
-def ask(instructions, messages, tools=None):
+def ask(instructions, messages, tools=None, name="Coach question"):
     """Answer the last message, letting the model call `tools`: name -> (schema, function)."""
+    with ai_log.question(name, messages[-1]["content"]) as (record, result):
+        result["output"] = _answer(instructions, messages, tools, record)
+        return result["output"]
+
+
+def _answer(instructions, messages, tools, record):
     _check_limit()
     items = list(messages)
     declared = [schema for schema, _ in (tools or {}).values()]
@@ -113,17 +132,19 @@ def ask(instructions, messages, tools=None):
         if declared:
             last = turn == MAX_ROUNDS - 1 or deadline - time.monotonic() < 15
             body |= {"tools": declared, "tool_choice": "none" if last else "auto"}
-        reply = _post(body, max(5, deadline - time.monotonic()))
+        reply = _post(body, max(5, deadline - time.monotonic()), record)
         calls = [item for item in reply["output"] if item.get("type") == "function_call"]
         if not calls:
             return _text(reply)
         # Reasoning items have to go back together with the calls they led to.
         items += reply["output"]
         for call in calls:
-            try:
-                result = tools[call["name"]][1](**json.loads(call["arguments"]))
-            except (KeyError, TypeError, ValueError) as exc:
-                result = {"error": str(exc)[:200]}
+            with record.step("tool", call.get("name", "?"), call.get("arguments", "")) as step:
+                try:
+                    result = tools[call["name"]][1](**json.loads(call["arguments"]))
+                except (KeyError, TypeError, ValueError) as exc:
+                    result = {"error": str(exc)[:200]}
+                step["output"] = result
             items.append({
                 "type": "function_call_output", "call_id": call["call_id"],
                 "output": json.dumps(result, ensure_ascii=False, separators=(",", ":")),
@@ -133,15 +154,17 @@ def ask(instructions, messages, tools=None):
 
 def read_images(instructions, images, name, schema):
     """What the pictures show, as an object of the given JSON schema."""
-    _check_limit()
-    reply = _post({
-        "instructions": instructions,
-        "input": [{"role": "user", "content": [
-            {"type": "input_image", "image_url": image, "detail": "high"} for image in images
-        ]}],
-        "text": {"format": {"type": "json_schema", "name": name, "schema": schema, "strict": True}},
-    }, 40)
-    try:
-        return json.loads(_text(reply))
-    except ValueError:
-        raise AIError("The label could not be read. Try a clearer photo.") from None
+    with ai_log.question("Label reading", f"{len(images)} photos") as (record, result):
+        _check_limit()
+        reply = _post({
+            "instructions": instructions,
+            "input": [{"role": "user", "content": [
+                {"type": "input_image", "image_url": image, "detail": "high"} for image in images
+            ]}],
+            "text": {"format": {"type": "json_schema", "name": name, "schema": schema, "strict": True}},
+        }, 40, record)
+        try:
+            result["output"] = json.loads(_text(reply))
+            return result["output"]
+        except ValueError:
+            raise AIError("The label could not be read. Try a clearer photo.") from None
