@@ -174,6 +174,6 @@ If Langfuse is set up, it receives the same questions, looked-up figures and ans
 - **Workouts:** records of one session from the app, Zepp and Apple Health are combined when their times overlap. Sessions whose times do not overlap cannot be merged by hand.
 - **Daily calories:** resting energy × 1.2, plus what the day's workouts burned, adjusted for the goal: −500 kcal to lose weight, +250 to build muscle, +400 to gain weight. Strength sessions count for at most 5 kcal per kg an hour, because bands read lifting high. Resting energy uses the Mifflin-St Jeor formula once height, age and sex are known, and 24 kcal per kg until then.
 - **Macros:** protein is 1.6 to 2.0 g per kg depending on the goal, fat is a quarter of the calories, and carbs are the rest.
-- **Food search:** your own foods, the Indian food table and saved results come first, then Open Food Facts and USDA.
+- **Food search:** foods you have eaten come first, most often eaten on top. Then the Indian food table, your own foods and saved results, then Open Food Facts and USDA. Everything those two find is saved, so the same search is answered from the database next time.
 
 These are estimates, not medical advice.

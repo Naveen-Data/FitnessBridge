@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, select, true, tuple_
 from sqlalchemy.dialects.postgresql import insert
 
 import ai
@@ -219,13 +219,30 @@ def _serialize(row):
     }
 
 
-def _search_local(conn, query):
-    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    pattern = f"%{escaped}%"
+def _logged(conn):
+    """Foods eaten before, as (provider, source id), with how often."""
+    # ponytail: reads every logged meal; keep a counter on nutrition_food if years of meals make it slow.
+    foods = db.logs.c.data["ingredients"]
+    item = func.jsonb_array_elements(case((func.jsonb_typeof(foods) == "array", foods), else_=func.jsonb_build_array())).table_valued("value").render_derived()
+    provider, source_id = item.c.value.op("->>")("source"), item.c.value.op("->>")("sourceId")
     rows = conn.execute(
-        select(db.nutrition_content).where(
-            db.nutrition_content.c["Dish Name"].ilike(pattern, escape="\\")
-        ).order_by(func.length(db.nutrition_content.c["Dish Name"])).limit(10)
+        select(provider, source_id, func.count()).select_from(db.logs.join(item, true()))
+        .where(db.logs.c.kind == "nutrition", source_id.is_not(None)).group_by(provider, source_id)
+    )
+    return {(row[0], row[1]): row[2] for row in rows}
+
+
+def _has_words(column, query):
+    """Every word, in any order: "curd classic" finds "Classic Curd"."""
+    return and_(*(column.icontains(word, autoescape=True) for word in query.split()))
+
+
+def _search_local(conn, query, logged):
+    name = db.nutrition_content.c["Dish Name"]
+    eaten = [source_id for provider, source_id in logged if provider == "indb"]
+    rows = conn.execute(
+        select(db.nutrition_content).where(_has_words(name, query))
+        .order_by(name.in_(eaten).desc(), func.length(name)).limit(10)
     ).mappings()
     results = []
     for index, row in enumerate(rows):
@@ -255,13 +272,18 @@ def _search_local(conn, query):
     return results
 
 
-def _search_cached(conn, query):
-    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+SAVED = 12
+
+
+def _search_cached(conn, query, logged):
+    table = db.nutrition_food
+    # Foods eaten before, then the user's own, then the plainest names. Typing saves many near misses,
+    # so newest first would push out the food that was eaten.
     rows = conn.execute(
-        select(db.nutrition_food)
-        .where(db.nutrition_food.c.name.ilike(f"%{escaped}%", escape="\\"))
-        .order_by(db.nutrition_food.c.id.desc())
-        .limit(8)
+        select(table).where(_has_words(table.c.name, query))
+        .order_by(tuple_(table.c.provider, table.c.source_id).in_(list(logged)).desc(), (table.c.provider == "custom").desc(),
+                  func.length(table.c.name), table.c.id.desc())
+        .limit(SAVED)
     )
     return [_serialize(row) for row in rows]
 
@@ -295,19 +317,26 @@ def _cache(conn, result):
     )}}
 
 
+# Searches the databases already answered; what they found is saved.
+# ponytail: forgotten on restart, which only means asking once more.
+_answered = set()
+
+
 def search(query):
     query = re.sub(r"\s+", " ", query).strip()
     if len(query) < 2 or len(query) > 100:
         return []
     with db.engine.connect() as conn:
-        local = _search_local(conn, query)
-        cached = _search_cached(conn, query)
-        # One word such as "egg" is in many dish names without being any of them: ask the databases too.
-        if (local and " " in query) or any(item["provider"] != "custom" for item in cached):
-            return [*local, *cached]
+        logged = _logged(conn)
+        local = _search_local(conn, query, logged)
+        cached = _search_cached(conn, query, logged)
+    known = sorted([*local, *cached], key=lambda food: -logged.get((food["provider"], food["sourceId"]), 0))
+    # One word such as "egg" is in many dish names without being any of them: ask the databases too.
+    if (local and " " in query) or len(cached) == SAVED or query.casefold() in _answered:
+        return known
 
     api_key = os.getenv("USDA_FDC_API_KEY") or os.getenv("USDA_API_KEY")
-    providers = []
+    providers, failed = [], False
     with ThreadPoolExecutor(max_workers=2) as executor:
         tasks = [executor.submit(server_log.carry(search_open_food_facts), query)]
         if api_key:
@@ -316,12 +345,16 @@ def search(query):
             try:
                 providers.extend(task.result())
             except (httpx.HTTPError, ValueError, KeyError):
-                continue
+                failed = True
+    if not failed:
+        _answered.add(query.casefold())
     unique = {}
     for result in providers:
         unique[(result["provider"], result["sourceId"])] = result
+    shown = {(food["provider"], food["sourceId"]) for food in known}
     with db.engine.begin() as conn:
-        return [*local, *cached, *(_cache(conn, result) for result in unique.values())]
+        saved = [_cache(conn, result) for result in unique.values()]
+    return [*known, *(food for food in saved if (food["provider"], food["sourceId"]) not in shown)]
 
 
 def save_custom(conn, item):
