@@ -1,6 +1,7 @@
 """The one place that talks to the AI provider (OpenAI's Responses API)."""
 
 import json
+import logging
 import os
 import time
 from datetime import UTC, datetime
@@ -10,6 +11,7 @@ from sqlalchemy import select
 
 import ai_log
 import db
+import server_log
 
 URL = "https://api.openai.com/v1/responses"
 MODEL = "gpt-5.6-luna"
@@ -76,21 +78,25 @@ def _request(body, timeout):
     if not enabled() or not url.startswith("https://"):
         raise AIError("AI is not set up on the server.")
     try:
-        response = httpx.post(
-            url,
-            timeout=timeout,
-            headers={"Authorization": "Bearer " + os.environ["COACH_KEY"]},
-            json={
-                "model": os.getenv("COACH_MODEL") or MODEL,
-                "reasoning": {"effort": "low"},
-                "max_output_tokens": 6000,
-                **body,
-            },
-        )
-        response.raise_for_status()
-        reply = response.json()
-        if not isinstance(reply.get("output"), list):
-            raise ValueError
+        with server_log.outside("OpenAI", os.getenv("COACH_MODEL") or MODEL) as facts:
+            response = httpx.post(
+                url,
+                timeout=timeout,
+                headers={"Authorization": "Bearer " + os.environ["COACH_KEY"]},
+                json={
+                    "model": os.getenv("COACH_MODEL") or MODEL,
+                    "reasoning": {"effort": "low"},
+                    "max_output_tokens": 6000,
+                    **body,
+                },
+            )
+            response.raise_for_status()
+            facts["status"] = response.status_code
+            reply = response.json()
+            facts["tokens"] = (reply.get("usage") or {}).get("total_tokens")
+            facts["answer"] = reply.get("status")
+            if not isinstance(reply.get("output"), list):
+                raise ValueError
         _count(reply)
         return reply
     except httpx.HTTPStatusError as exc:
@@ -144,6 +150,7 @@ def _answer(instructions, messages, tools, record):
                     result = tools[call["name"]][1](**json.loads(call["arguments"]))
                 except (KeyError, TypeError, ValueError) as exc:
                     result = {"error": str(exc)[:200]}
+                    server_log.note("AI tool failed", logging.WARNING, tool=call.get("name"), error=server_log.fault(exc))
                 step["output"] = result
             items.append({
                 "type": "function_call_output", "call_id": call["call_id"],

@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 import ai
 import db
+import server_log
 
 USDA_URL = "https://api.nal.usda.gov/fdc/v1/foods/search"
 OFF_PRODUCT_URL = "https://world.openfoodfacts.org/api/v2/product/"
@@ -76,15 +77,17 @@ def _usda_profile(food):
 
 
 def search_usda(query, api_key):
-    response = httpx.post(
-        USDA_URL,
-        params={"api_key": api_key},
-        json={"query": query, "pageSize": 8},
-        headers={"User-Agent": USER_AGENT},
-        timeout=8,
-    )
-    response.raise_for_status()
-    foods = response.json().get("foods", [])
+    with server_log.outside("USDA", "search") as facts:
+        response = httpx.post(
+            USDA_URL,
+            params={"api_key": api_key},
+            json={"query": query, "pageSize": 8},
+            headers={"User-Agent": USER_AGENT},
+            timeout=8,
+        )
+        response.raise_for_status()
+        foods = response.json().get("foods", [])
+        facts["found"] = len(foods)
     results = []
     for food in foods:
         name = str(food.get("description") or "").strip()
@@ -172,14 +175,17 @@ def search_open_food_facts(query):
     }
 
     def request(search_query):
-        response = httpx.get(
-            OFF_URL,
-            params={**params, "q": search_query},
-            headers={"User-Agent": _off_agent()},
-            timeout=8,
-        )
-        response.raise_for_status()
-        return response.json().get("hits", [])
+        with server_log.outside("Open Food Facts", "search") as facts:
+            response = httpx.get(
+                OFF_URL,
+                params={**params, "q": search_query},
+                headers={"User-Agent": _off_agent()},
+                timeout=8,
+            )
+            response.raise_for_status()
+            hits = response.json().get("hits", [])
+            facts["found"] = len(hits)
+        return hits
 
     hits = request(query)
     if not hits:
@@ -303,9 +309,9 @@ def search(query):
     api_key = os.getenv("USDA_FDC_API_KEY") or os.getenv("USDA_API_KEY")
     providers = []
     with ThreadPoolExecutor(max_workers=2) as executor:
-        tasks = [executor.submit(search_open_food_facts, query)]
+        tasks = [executor.submit(server_log.carry(search_open_food_facts), query)]
         if api_key:
-            tasks.append(executor.submit(search_usda, query, api_key))
+            tasks.append(executor.submit(server_log.carry(search_usda), query, api_key))
         for task in tasks:
             try:
                 providers.extend(task.result())
@@ -357,12 +363,14 @@ def by_barcode(code):
     if row and (row.provider == "custom" or row.data.get("detailed")):
         return {"sourceId": ident, "food": _serialize(row)}
     try:
-        response = httpx.get(
-            OFF_PRODUCT_URL + code + ".json", params={"fields": OFF_FIELDS},
-            headers={"User-Agent": _off_agent()}, timeout=8, follow_redirects=True,
-        )
-        if response.status_code != 404:
-            response.raise_for_status()
+        with server_log.outside("Open Food Facts", "barcode") as facts:
+            response = httpx.get(
+                OFF_PRODUCT_URL + code + ".json", params={"fields": OFF_FIELDS},
+                headers={"User-Agent": _off_agent()}, timeout=8, follow_redirects=True,
+            )
+            facts["status"] = response.status_code  # 404 when nobody has added the product
+            if response.status_code != 404:
+                response.raise_for_status()
         food = _off_food(response.json().get("product") or {})
     except (httpx.HTTPError, ValueError, AttributeError):
         food = None
@@ -529,7 +537,7 @@ def match(heard, usual):
     unknown = [index for index, item in enumerate(foods) if item["usual"] is None]
     if unknown:
         with ThreadPoolExecutor(max_workers=4) as executor:
-            hits = dict(zip(unknown, executor.map(lambda index: _with_calories(search(foods[index]["search"])), unknown)))
+            hits = dict(zip(unknown, executor.map(server_log.carry(lambda index: _with_calories(search(foods[index]["search"]))), unknown)))
         picks = {}
         if any(hits.values()):
             chosen = _ask_json(

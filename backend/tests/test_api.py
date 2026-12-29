@@ -1,7 +1,6 @@
 import importlib.util
 import json
 import logging
-import os
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -1206,32 +1205,92 @@ def test_zepp_token_from_the_app_is_checked_encrypted_and_catches_up(client, mon
     assert zepp_sync._login() == ("old-deployed-token", "42")
 
 
-def test_server_log_names_the_fault_and_nothing_private(client, monkeypatch, tmp_path):
+@pytest.fixture
+def server_lines(monkeypatch, tmp_path):
+    """Turn the log file on for one test; call it for the raw text and the parsed lines."""
     names = ("fitnessbridge", "uvicorn", "zepp.scheduler")
     before = {name: list(logging.getLogger(name).handlers) for name in names}
     monkeypatch.setenv("LOG_DIR", str(tmp_path))
-    try:
-        server_log.start("api")
-        client.get("goals")
-        client.get("nutrition/barcode/3017620422003x")
-        stranger = client.get("http://test/wp-login-secret").status_code
+    monkeypatch.setenv("ZEPP_USER_ID", "60417")
+    server_log.start("api")
 
-        def broken(*args, **kwargs):
-            raise OperationalError("select secret-weight", {"weight": 81.5}, ValueError("secret-weight"))
-
-        monkeypatch.setattr(main, "daily", broken)
-        assert client.get("daily").status_code == 503
+    def read():
         written = (tmp_path / "api.log").read_text()
-    finally:
-        for name in names:
-            for handler in set(logging.getLogger(name).handlers) - set(before[name]):
-                logging.getLogger(name).removeHandler(handler)
-                handler.close()
-        server_log.log.propagate = True
-    lines = [json.loads(line) for line in written.splitlines()]
-    assert [(line["route"], line["status"]) for line in lines if "route" in line] == [
-        ("/api/v1/goals", 200), ("/api/v1/nutrition/barcode/{code}", 422), ("(no such page)", stranger), ("/api/v1/daily", 503),
+        return written, [json.loads(line) for line in written.splitlines()]
+
+    yield read
+    for name in names:
+        for handler in set(logging.getLogger(name).handlers) - set(before[name]):
+            logging.getLogger(name).removeHandler(handler)
+            handler.close()
+    logging.getLogger("uvicorn.error").removeFilter(server_log._keep_message_private)
+    server_log.log.propagate = True
+
+
+def test_server_log_explains_faults_without_private_data(client, server_lines, monkeypatch):
+    private = {"weight": 81.5, "food": "Paneer Tikka"}
+    client.get("goals")
+    client.get("nutrition/barcode/3017620422003x")
+    stranger = client.get("http://test/wp-login-secret").status_code
+
+    def off(url, **kwargs):
+        if "3017620422003" in url:
+            return httpx.Response(503, text=private["food"], request=httpx.Request("GET", url))
+        raise httpx.ConnectTimeout(private["food"])
+
+    monkeypatch.setattr(nutrition.httpx, "get", off)
+    monkeypatch.delenv("USDA_FDC_API_KEY", raising=False)
+    monkeypatch.delenv("USDA_API_KEY", raising=False)
+    client.get("nutrition/barcode/3017620422003")
+    client.get("nutrition/search", params={"q": private["food"]})
+
+    def broken(*args, **kwargs):
+        raise OperationalError(private["food"], private, ValueError(private["food"]))
+
+    monkeypatch.setattr(main, "daily", broken)
+    failed = client.get("daily", params={"date": day, "name": private["food"]})
+    assert failed.status_code == 503
+
+    def crash(*args, **kwargs):
+        raise KeyError(private["food"])
+
+    monkeypatch.setattr(main, "daily", crash)
+    with pytest.raises(KeyError):
+        client.get("daily")
+
+    written, lines = server_lines()
+    asked = [line for line in lines if line["message"] == "request"]
+    assert [(line["route"], line["status"]) for line in asked] == [
+        ("/api/v1/goals", 200), ("/api/v1/nutrition/barcode/{code}", 422), ("(no such page)", stranger),
+        ("/api/v1/nutrition/barcode/{code}", 200), ("/api/v1/nutrition/search", 200), ("/api/v1/daily", 503), ("/api/v1/daily", 500),
     ]
-    fault = next(line for line in lines if "error" in line)
-    assert fault["error"][0]["type"] == "OperationalError" and "broken" in fault["error"][0]["at"][-1]
-    assert not any(private in written for private in ("secret", "81.5", "3017620422003", os.environ["API_TOKEN"]))
+    assert asked[1]["invalid"] == ["path.code: string_pattern_mismatch"]
+    assert asked[5]["query"] == {"date": day, "name": "***"} and asked[5]["id"] == failed.headers["x-request-id"]
+    assert asked[5]["error"][0]["type"] == "OperationalError" and asked[6]["error"][0]["type"] == "KeyError"
+    assert any("in broken" in at or " broken:" in at for at in asked[5]["error"][0]["at"])
+    # An answer of 200 can hide a service that is down; its own line shows it, under the same id.
+    down = [line for line in lines if line["message"] == "outside call failed"]
+    assert [(line["id"], line["error"][0]["type"]) for line in down] == [
+        (asked[3]["id"], "HTTPStatusError"), (asked[4]["id"], "ConnectTimeout"),
+    ]
+    assert down[0]["error"][0]["status"] == 503
+    for value in ("Paneer", "81.5", "3017620422003", "wp-login", main.token):
+        assert value not in written
+
+
+@pytest.mark.parametrize("text", [
+    "Bearer abc.def", "me.too@example.co.in", "+91 98765 43210", "9876543210", "3017620422003", "10.0.0.12",
+    "postgresql://fit:hunter2@db/x", "https://x.test/a?q=paneer&api_key=abc", "sk-proj-" + "a1B2" * 12, "user 60417",
+])
+def test_mask_hides_private_text(text, monkeypatch):
+    monkeypatch.setenv("ZEPP_USER_ID", "60417")
+    hidden = server_log.mask({"text": [text]}, server_log._secrets())["text"][0]
+    assert "***" in hidden
+    for part in ("abc", "example", "98765", "3017", "10.0", "hunter2", "paneer", "a1B2", "60417"):
+        assert part not in hidden
+
+
+def test_mask_leaves_what_finds_a_fault():
+    kept = {"route": "/api/v1/workouts/{workout_id}", "day": "2026-12-29", "ms": 12345678,
+            "id": "0b9a3c1e-5f0a-4b6e-9d53-2f6f0c1a7e11", "at": ["main.py:134 today: return daily(conn, date)"]}
+    assert server_log.mask(kept) == kept

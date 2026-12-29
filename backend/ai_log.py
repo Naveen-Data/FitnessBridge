@@ -13,6 +13,8 @@ from contextlib import contextmanager
 
 import httpx
 
+import server_log
+
 HOST = "https://cloud.langfuse.com"  # EU; LANGFUSE_HOST picks another region
 log = logging.getLogger("uvicorn.error")
 
@@ -70,6 +72,11 @@ def question(name, asked):
     try:
         with record.step("agent", name, asked, root=True) as result:
             yield record, result
+    except Exception as exc:
+        # The app often shows this as a normal answer, so the request line alone would not tell.
+        reason = str(exc) if type(exc).__module__ == "ai" else type(exc).__name__
+        server_log.note("AI question failed", logging.WARNING, question=name, reason=reason, error=server_log.fault(exc))
+        raise
     finally:
         if os.getenv("LANGFUSE_PROJECT_ID") and os.getenv("LANGFUSE_SECRET_KEY"):
             threading.Thread(target=_send, args=(record.spans,), daemon=True).start()

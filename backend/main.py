@@ -18,11 +18,13 @@ from fastapi import (
     Path,
     Request,
 )
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
+from starlette.exceptions import HTTPException as AnyHTTPException
 
 import ai
 import capture
@@ -92,6 +94,8 @@ app.add_middleware(server_log.RequestLog)
 
 @app.exception_handler(RequestValidationError)
 def invalid(request: Request, exc: RequestValidationError):
+    # Which fields and what was wrong with them, never what they held.
+    request.scope["log"]["invalid"] = [f"{'.'.join(map(str, x['loc']))}: {x['type']}" for x in exc.errors()[:10]]
     return JSONResponse(
         status_code=422,
         content={
@@ -101,9 +105,15 @@ def invalid(request: Request, exc: RequestValidationError):
     )
 
 
+@app.exception_handler(AnyHTTPException)
+async def refused(request: Request, exc: AnyHTTPException):
+    request.scope["log"]["reason"] = exc.detail
+    return await http_exception_handler(request, exc)
+
+
 @app.exception_handler(SQLAlchemyError)
 def unavailable(request: Request, exc: SQLAlchemyError):
-    server_log.log.error("Database unavailable", extra={"facts": {"error": server_log.fault(exc)}})
+    request.scope["log"]["error"] = server_log.fault(exc)
     return JSONResponse(status_code=503, content={"detail": "Database unavailable"})
 
 
@@ -125,7 +135,9 @@ def health():
 
 @api.post("/sync")
 def sync(batch: s.Batch, conn=connection):
-    return db.ingest_batch(conn, batch)
+    result = db.ingest_batch(conn, batch)
+    server_log.note("phone sync", metric=batch.metric, **result)
+    return result
 
 
 @api.get("/daily")
