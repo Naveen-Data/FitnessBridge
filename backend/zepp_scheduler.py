@@ -7,6 +7,7 @@ from secrets import token_hex
 from fastapi import HTTPException
 
 import db
+import log_sender
 import server_log
 from workouts import remove_duplicates
 from zepp_sync import ZONE, import_chart_range, import_recovery, import_steps
@@ -73,4 +74,5 @@ def run() -> None:
 
 if __name__ == "__main__":
     server_log.start("sync")
+    log_sender.start()
     run()

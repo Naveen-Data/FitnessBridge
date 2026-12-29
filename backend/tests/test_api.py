@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import logging
+import logging.handlers
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -12,6 +13,7 @@ from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.exc import OperationalError
 
 import db
+import log_sender
 import main
 import mcp_server
 import nutrition
@@ -1294,3 +1296,49 @@ def test_mask_leaves_what_finds_a_fault():
     kept = {"route": "/api/v1/workouts/{workout_id}", "day": "2026-12-29", "ms": 12345678,
             "id": "0b9a3c1e-5f0a-4b6e-9d53-2f6f0c1a7e11", "at": ["main.py:134 today: return daily(conn, date)"]}
     assert server_log.mask(kept) == kept
+
+
+def test_every_log_line_reaches_oracle_once(tmp_path, monkeypatch):
+    """Through an outage, half-written lines, files filling up and restarts."""
+    got, up = [], True
+
+    def send(name, entries):
+        if not up:
+            raise OSError
+        got.extend(json.loads(line)["n"] for _, _, line in entries)
+
+    def drain():
+        while log_sender.send_new(str(tmp_path), send):
+            pass
+
+    monkeypatch.setattr(log_sender, "MOST", 700)
+    handler = logging.handlers.RotatingFileHandler(tmp_path / "api.log", maxBytes=2000, backupCount=3)
+    handler.setFormatter(server_log.JsonLines())
+    count = 0
+
+    def write(times):
+        nonlocal count
+        for _ in range(times):
+            record = logging.makeLogRecord({"msg": "request", "facts": {"n": count}})
+            handler.emit(record)
+            count += 1
+
+    write(3)
+    drain()
+    up = False
+    write(50)  # rolls over more than once while Oracle is away
+    assert (tmp_path / "api.log.2").exists()
+    with pytest.raises(OSError):
+        drain()
+    up = True
+    drain()
+    handler.stream.write('{"n": ')
+    handler.stream.flush()
+    drain()
+    assert got == list(range(count))
+    handler.stream.write(f"{count}}}\n")
+    handler.stream.flush()
+    drain()
+    drain()
+    handler.close()
+    assert got == list(range(count + 1))

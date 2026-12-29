@@ -13,6 +13,7 @@ dependencies = [
     "cryptography",
     "zepp-export",
     "mcp>=2,<3",
+    "oci>=2.195.1",
 ]
 
 [dependency-groups]
