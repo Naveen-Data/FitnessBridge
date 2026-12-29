@@ -43,6 +43,7 @@ def summary(conn):
         "profile": True,  # and age and sex with the goals
         "barcodes": True,  # and looks up and saves foods by barcode
         "ai": ai.enabled(),  # and reads label photos and answers with a conversation
+        "spoken": ai.enabled(),  # and turns a spoken sentence into foods
         "login": True,  # and takes a new Zepp token from the app
         "ok": not failed,
         "message": first["error"] if first else None,
