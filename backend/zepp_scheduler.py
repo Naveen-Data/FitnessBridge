@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta
 from fastapi import HTTPException
 
 import db
+import server_log
 from workouts import remove_duplicates
 from zepp_sync import ZONE, import_chart_range, import_recovery, import_steps
 
@@ -27,6 +28,7 @@ def sync_day(day: date) -> None:
         try:
             signal.alarm(120)
             result = call()
+            result.pop("steps", None)  # counts of records are fine to log, the user's own figures are not
             logger.info("Zepp %s sync completed for %s: %s", operation, day, result)
         except HTTPException as exc:
             logger.error("Zepp %s sync failed for %s (HTTP %s): %s", operation, day, exc.status_code, exc.detail)
@@ -64,4 +66,5 @@ def run() -> None:
 
 
 if __name__ == "__main__":
+    server_log.start("sync")
     run()

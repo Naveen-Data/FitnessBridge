@@ -22,6 +22,13 @@ services:
       TZ: Asia/Kolkata
       USDA_FDC_API_KEY: ${USDA_FDC_API_KEY:-}
       OPENFOODFACTS_CONTACT_EMAIL: ${OPENFOODFACTS_CONTACT_EMAIL:-}
+      LOG_DIR: /logs
+    volumes:
+      # On the server itself, so a deploy does not lose them and OCI Logging can read them.
+      - /var/log/fitnessbridge:/logs
+    logging: &console
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
       interval: 5s
@@ -43,3 +50,7 @@ services:
       ZEPP_USER_ID: ${ZEPP_USER_ID:-}
       ZEPP_BASE_URL: ${ZEPP_BASE_URL:-https://api-mifit-us2.zepp.com}
       TZ: Asia/Kolkata
+      LOG_DIR: /logs
+    volumes:
+      - /var/log/fitnessbridge:/logs
+    logging: *console
