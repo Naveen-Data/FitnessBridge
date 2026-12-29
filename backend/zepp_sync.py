@@ -1,7 +1,7 @@
 import json
+import logging
 import os
 from base64 import urlsafe_b64encode
-from contextlib import suppress
 from datetime import date, datetime, time, timedelta
 from hashlib import sha256
 from uuid import NAMESPACE_URL, uuid5
@@ -14,6 +14,7 @@ from zepp_export.exceptions import ZeppAPIError, ZeppAuthError, ZeppDecodeError
 
 import db
 import schemas as s
+import server_log
 import zepp_status
 from analytics import sleep_bounds
 from workouts import save_workout
@@ -40,15 +41,21 @@ def _login():
         try:
             return tuple(json.loads(_cipher().decrypt(saved["login"])))
         except InvalidToken:
-            pass
+            server_log.note("The Zepp token saved from the app cannot be read; using the server's own", logging.WARNING)
     return os.getenv("ZEPP_TOKEN"), os.getenv("ZEPP_USER_ID")
+
+
+class _LoggedClient(ZeppClient):
+    def _request(self, method, path, *args, **kwargs):
+        with server_log.outside("Zepp", path.replace(str(self.user_id), "{user}")):
+            return super()._request(method, path, *args, **kwargs)
 
 
 def _client(login=None):
     token, user = login or _login()
     if not token or not user:
         raise HTTPException(503, "Zepp is not signed in. Paste a token in Settings.")
-    return ZeppClient(token, user, os.getenv("ZEPP_BASE_URL", "https://api-mifit-us2.zepp.com"))
+    return _LoggedClient(token, user, os.getenv("ZEPP_BASE_URL", "https://api-mifit-us2.zepp.com"))
 
 
 def save_login(token, user=None):
@@ -86,8 +93,10 @@ def catch_up(days):
         *(lambda day=day: import_steps(day) for day in days),
         lambda: import_chart_range(min(days), max(days)),
     ):
-        with suppress(Exception):  # each import notes its own failure in the status
+        try:
             call()
+        except Exception as exc:  # each import notes its own failure in the status
+            server_log.note("Zepp catch-up step failed", logging.WARNING, reason=getattr(exc, "detail", None), error=server_log.fault(exc))
 
 
 def _replace_daily_log(conn, kind, day, data):

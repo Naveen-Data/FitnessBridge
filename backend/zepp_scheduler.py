@@ -2,6 +2,7 @@ import logging
 import signal
 import time
 from datetime import date, datetime, timedelta
+from secrets import token_hex
 
 from fastapi import HTTPException
 
@@ -19,12 +20,17 @@ def _timeout(_signal, _frame):
     raise TimeoutError("Zepp sync exceeded its time limit")
 
 
+def _where(exc):
+    return {"facts": {"error": server_log.fault(exc)}}
+
+
 def sync_day(day: date) -> None:
     for operation, call in (
         ("recovery", lambda: import_recovery(day, ZONE.key)),
         ("steps", lambda: import_steps(day)),
         ("charts", lambda: import_chart_range(day, day)),
     ):
+        server_log.trace.set(token_hex(4))
         try:
             signal.alarm(120)
             result = call()
@@ -33,7 +39,7 @@ def sync_day(day: date) -> None:
         except HTTPException as exc:
             logger.error("Zepp %s sync failed for %s (HTTP %s): %s", operation, day, exc.status_code, exc.detail)
         except Exception as exc:
-            logger.error("Zepp %s sync failed for %s (%s)", operation, day, type(exc).__name__)
+            logger.error("Zepp %s sync failed for %s (%s)", operation, day, type(exc).__name__, extra=_where(exc))
         finally:
             signal.alarm(0)
 
@@ -51,7 +57,7 @@ def run() -> None:
                 signal.alarm(120)
                 logger.info("Zepp 30-day chart sync: %s", import_chart_range(today - timedelta(days=30), today))
             except Exception as exc:
-                logger.error("Zepp 30-day chart sync failed (%s)", type(exc).__name__)
+                logger.error("Zepp 30-day chart sync failed (%s)", type(exc).__name__, extra=_where(exc))
             finally:
                 signal.alarm(0)
             try:
@@ -59,7 +65,7 @@ def run() -> None:
                     db.lock(conn)
                     logger.info("Duplicate workouts merged: %s", remove_duplicates(conn))
             except Exception as exc:
-                logger.error("Duplicate cleanup failed (%s)", type(exc).__name__)
+                logger.error("Duplicate cleanup failed (%s)", type(exc).__name__, extra=_where(exc))
             last_day = today
         sync_day(today)
         time.sleep(max(0, INTERVAL_SECONDS - (time.monotonic() - started)))
