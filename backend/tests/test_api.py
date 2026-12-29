@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import json
 import logging
@@ -12,6 +13,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.exc import OperationalError
 
+import backup
 import db
 import log_sender
 import main
@@ -1342,3 +1344,91 @@ def test_every_log_line_reaches_oracle_once(tmp_path, monkeypatch):
     drain()
     handler.close()
     assert got == list(range(count + 1))
+
+
+def test_strangers_are_refused_before_their_body_is_read(client):
+    for path in ("/api/v1/sync", "/api/v1/nutrition/label", "/mcp", "/docs", "/openapi.json", "/.env"):
+        for authorization in (b"", b"Bearer " + b"x" * 40):
+            assert _raw(path, authorization)[0]["status"] == 401, path
+    assert client.get("http://test/openapi.json").status_code == 404
+    assert client.get("http://test/health", headers={"Authorization": ""}).status_code == 200
+
+
+def _raw(path, authorization):
+    """Answers to a request whose body must never be asked for."""
+    sent = []
+
+    async def receive():
+        raise AssertionError("the body was read")
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "https", "path": path, "raw_path": path.encode(),
+             "root_path": "", "query_string": b"", "headers": [(b"authorization", authorization), (b"content-length", b"999999999")],
+             "client": ("203.0.113.9", 1), "server": ("test", 443)}
+    asyncio.run(main.app(scope, receive, send))
+    return sent
+
+
+def test_web_app_can_read_a_refusal(client):
+    origin = main.allowed_origins[0]
+    answer = client.get("goals", headers={"Authorization": "bad", "Origin": origin})
+    assert answer.status_code == 401 and answer.headers["access-control-allow-origin"] == origin
+    asked = {"Origin": origin, "Access-Control-Request-Method": "PUT", "Access-Control-Request-Headers": "authorization", "Authorization": ""}
+    assert client.options("goals", headers=asked).status_code == 200
+
+
+def test_bots_cannot_fill_the_log(client, server_lines, monkeypatch):
+    clock = [6000.0]
+    monkeypatch.setattr(server_log.time, "monotonic", lambda: clock[0])
+    for _ in range(50):
+        client.get("http://test/wp-admin", headers={"Authorization": ""})
+    client.get("goals")  # the owner's requests are always written
+    clock[0] += 60
+    client.get("http://test/wp-admin", headers={"Authorization": ""})
+    lines = [line for line in server_lines()[1] if line["message"] == "request"]
+    assert [line["status"] for line in lines] == [401] * server_log.STRANGERS + [200, 401]
+    assert lines[-1]["leftOut"] == 50 - server_log.STRANGERS and lines[-1]["reason"] == "Authentication required"
+
+
+def _wipe():
+    with db.engine.begin() as conn:
+        for table in reversed(db.metadata.sorted_tables):
+            conn.execute(table.delete())
+
+
+def test_backup_brings_back_what_was_typed_and_not_the_zepp_login(client):
+    client.put("goals", json={"goalType": "maintain", "heightCm": 175.5})
+    meal = {"date": day, "name": "Dal – दाल", "calories": 301.7, "notes": 'a "quoted" line\nand 50% more'}
+    assert client.post("nutrition", json=meal).status_code == 200
+    client.post("nutrition/foods", json={"name": "Chikki", "barcode": "3017620422003", "nutrientsPer100g": {"caloriesKcal": 480.25}})
+    client.post("workouts", json={"date": day, "name": "Legs", "startedAt": day + "T10:00:00Z", "duration": 45,
+                                  "exercises": [{"name": "Squat", "sets": [{"reps": 5, "weight": 82.5}]}]})
+    sync(client, "weight", [sample(metric="weight", unit="kg", value=81.35)])
+    sync(client, "heartRate", [sample(metric="heartRate", unit="bpm", value=61)])
+    with db.engine.begin() as conn:
+        for kind in ("zepp_deleted", "zepp_login", "zepp_steps"):
+            conn.execute(db.logs.insert().values(kind=kind, date=date(2026, 3, 8), data={"sourceId": "77"}))
+        conn.execute(db.nutrition_content.insert().values({"Dish Name": "Poha", "Folate (µg)": 1.1}))
+
+    def seen():
+        rows = [client.get(path).json() for path in ("goals", "nutrition", "workouts", "weights", "nutrition/barcode/3017620422003")]
+        return json.loads(json.dumps(rows), object_hook=lambda item: {key: value for key, value in item.items() if key != "id"})
+
+    before, (copy, counts) = seen(), backup.make()
+    assert counts == {"logs": 3, "goals": 1, "nutrition_food": 1, "indian_food_nutrition_processed": 1, "samples": 1}
+    with pytest.raises(SystemExit):
+        backup.restore(copy)  # there is something here to lose
+    assert seen() == before
+
+    _wipe()
+    with db.engine.begin() as conn:  # a new server has already asked Zepp
+        conn.execute(db.logs.insert().values(kind="zepp_steps", date=date(2026, 3, 8), data={"steps": 1}))
+        conn.execute(db.logs.insert().values(kind="workouts", date=date(2026, 3, 8), data={"source": "zepp", "sourceId": "77", "name": "x"}))
+    assert backup.restore(copy) == counts
+    assert seen() == before
+    assert backup.make()[1] == counts
+    with db.engine.connect() as conn:
+        assert set(conn.scalars(select(db.logs.c.kind))) == {"nutrition", "workouts", "zepp_deleted", "zepp_steps"}
+    assert client.post("nutrition", json=meal).status_code == 200  # new entries still get a free number

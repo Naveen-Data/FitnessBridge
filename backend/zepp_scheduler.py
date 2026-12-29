@@ -6,6 +6,7 @@ from secrets import token_hex
 
 from fastapi import HTTPException
 
+import backup
 import db
 import log_sender
 import server_log
@@ -47,7 +48,7 @@ def sync_day(day: date) -> None:
 
 def run() -> None:
     signal.signal(signal.SIGALRM, _timeout)
-    last_day = None
+    last_day = last_backup = None
     while True:
         started = time.monotonic()
         today = datetime.now(ZONE).date()
@@ -69,6 +70,16 @@ def run() -> None:
                 logger.error("Duplicate cleanup failed (%s)", type(exc).__name__, extra=_where(exc))
             last_day = today
         sync_day(today)
+        if last_backup != today:  # tried again in 10 minutes if it fails
+            try:
+                signal.alarm(120)
+                if counts := backup.upload():
+                    logger.info("Backup stored: %s", counts)
+                last_backup = today
+            except Exception as exc:
+                logger.error("Backup failed (%s)", type(exc).__name__, extra=_where(exc))
+            finally:
+                signal.alarm(0)
         time.sleep(max(0, INTERVAL_SECONDS - (time.monotonic() - started)))
 
 

@@ -23,6 +23,8 @@ trace = ContextVar("trace", default=None)
 
 # Parameters whose values help find a fault and say nothing private. Others are named, their values hidden.
 PLAIN = {"date", "start", "end", "days", "period", "timeZone"}
+# Lines a minute about requests without the token. Bots must not fill the disk or the log service.
+STRANGERS = 20
 HIDDEN = "***"
 PRIVATE = re.compile(
     r"(?i:bearer|basic)\s+\S+"  # a login header
@@ -152,6 +154,17 @@ class RequestLog:
 
     def __init__(self, app):
         self.app = app
+        self.minute = self.strangers = 0
+
+    def _room(self, extra):
+        """Whether this minute has room for a stranger's line. The next minute's first line says how many were left out."""
+        minute = int(time.monotonic() // 60)
+        if minute != self.minute:
+            if self.strangers > STRANGERS:
+                extra["leftOut"] = self.strangers - STRANGERS
+            self.minute, self.strangers = minute, 0
+        self.strangers += 1
+        return self.strangers <= STRANGERS
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -174,8 +187,8 @@ class RequestLog:
             raise
         finally:
             # The route's pattern, not the address: that can hold a barcode or whatever a stranger typed.
-            route = getattr(scope.get("route"), "path", None) or "(no such page)"
-            if route != "/health" or status >= 400:
+            route = getattr(scope.get("route"), "path", None) or ("(no such page)" if scope.get("signed_in") else "(not signed in)")
+            if (route != "/health" or status >= 400) and (scope.get("signed_in") or self._room(extra)):
                 asked = parse_qsl(scope["query_string"].decode("latin-1"), keep_blank_values=True)[:10]
                 sent = dict(scope["headers"]).get(b"content-length", b"").decode("latin-1")
                 note(

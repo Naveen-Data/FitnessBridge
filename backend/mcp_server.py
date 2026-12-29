@@ -60,17 +60,21 @@ def _limit(value: int, maximum: int) -> int:
 
 
 class BearerAuthASGI:
-    def __init__(self, app: Callable, api_token: str):
+    """Turns strangers away before a byte of what they send is read, so they cannot fill the memory."""
+
+    def __init__(self, app: Callable, api_token: str, open_paths: tuple[str, ...] = ()):
         self.app = app
         self.api_token = api_token
+        self.open_paths = open_paths
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["method"] == "OPTIONS":
+        if scope["type"] != "http" or scope["path"] in self.open_paths:
             await self.app(scope, receive, send)
             return
         authorization = dict(scope.get("headers", [])).get(b"authorization", b"")
         expected = f"Bearer {self.api_token}".encode()
         if not secrets.compare_digest(authorization, expected):
+            scope.setdefault("log", {})["reason"] = "Authentication required"
             body = b'{"detail":"Authentication required"}'
             await send(
                 {
@@ -84,6 +88,7 @@ class BearerAuthASGI:
             )
             await send({"type": "http.response.body", "body": body})
             return
+        scope["signed_in"] = True
         await self.app(scope, receive, send)
 
 

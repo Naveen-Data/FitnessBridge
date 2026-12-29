@@ -4,6 +4,9 @@ services:
     image: ${FITNESS_IMAGE:-fitnessbridge-api:local}
     restart: unless-stopped
     network_mode: host
+    # Nothing inside can gain more rights, and a runaway request cannot take the whole server down.
+    security_opt: &locked ["no-new-privileges:true"]
+    mem_limit: 2g
     command: ["sh", "-c", "alembic upgrade head && exec uvicorn main:app --host 127.0.0.1 --port 8000 --no-access-log"]
     environment:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
@@ -38,6 +41,8 @@ services:
     image: ${FITNESS_IMAGE:-fitnessbridge-api:local}
     restart: unless-stopped
     network_mode: host
+    security_opt: *locked
+    mem_limit: 1g
     command: ["python", "zepp_scheduler.py"]
     working_dir: /app
     depends_on:
@@ -52,6 +57,7 @@ services:
       TZ: Asia/Kolkata
       LOG_DIR: /logs
       OCI_LOG_ID: ${OCI_LOG_ID:-}
+      OCI_BACKUP_BUCKET: ${OCI_BACKUP_BUCKET:-}
     volumes:
       - /var/log/fitnessbridge:/logs
     logging: *console
