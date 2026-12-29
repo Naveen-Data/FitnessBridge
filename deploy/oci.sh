@@ -31,7 +31,7 @@ export FITNESS_IMAGE="fitnessbridge-api:$1"
 compose=(docker compose --project-name fitnessbridge --env-file "$tmp_env"
   -f compose.oci.yaml)
 "${compose[@]}" config --quiet
-"${compose[@]}" build api
+"${compose[@]}" build --pull api  # --pull: with the latest security fixes underneath
 mv -f "$tmp_env" "$env_file"
 trap - EXIT
 compose=(docker compose --project-name fitnessbridge --env-file "$env_file"

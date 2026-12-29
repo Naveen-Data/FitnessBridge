@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import json
 import logging
@@ -1342,3 +1343,49 @@ def test_every_log_line_reaches_oracle_once(tmp_path, monkeypatch):
     drain()
     handler.close()
     assert got == list(range(count + 1))
+
+
+def test_strangers_are_refused_before_their_body_is_read(client):
+    for path in ("/api/v1/sync", "/api/v1/nutrition/label", "/mcp", "/docs", "/openapi.json", "/.env"):
+        for authorization in (b"", b"Bearer " + b"x" * 40):
+            assert _raw(path, authorization)[0]["status"] == 401, path
+    assert client.get("http://test/openapi.json").status_code == 404
+    assert client.get("http://test/health", headers={"Authorization": ""}).status_code == 200
+
+
+def _raw(path, authorization):
+    """Answers to a request whose body must never be asked for."""
+    sent = []
+
+    async def receive():
+        raise AssertionError("the body was read")
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "https", "path": path, "raw_path": path.encode(),
+             "root_path": "", "query_string": b"", "headers": [(b"authorization", authorization), (b"content-length", b"999999999")],
+             "client": ("203.0.113.9", 1), "server": ("test", 443)}
+    asyncio.run(main.app(scope, receive, send))
+    return sent
+
+
+def test_web_app_can_read_a_refusal(client):
+    origin = main.allowed_origins[0]
+    answer = client.get("goals", headers={"Authorization": "bad", "Origin": origin})
+    assert answer.status_code == 401 and answer.headers["access-control-allow-origin"] == origin
+    asked = {"Origin": origin, "Access-Control-Request-Method": "PUT", "Access-Control-Request-Headers": "authorization", "Authorization": ""}
+    assert client.options("goals", headers=asked).status_code == 200
+
+
+def test_bots_cannot_fill_the_log(client, server_lines, monkeypatch):
+    clock = [6000.0]
+    monkeypatch.setattr(server_log.time, "monotonic", lambda: clock[0])
+    for _ in range(50):
+        client.get("http://test/wp-admin", headers={"Authorization": ""})
+    client.get("goals")  # the owner's requests are always written
+    clock[0] += 60
+    client.get("http://test/wp-admin", headers={"Authorization": ""})
+    lines = [line for line in server_lines()[1] if line["message"] == "request"]
+    assert [line["status"] for line in lines] == [401] * server_log.STRANGERS + [200, 401]
+    assert lines[-1]["leftOut"] == 50 - server_log.STRANGERS and lines[-1]["reason"] == "Authentication required"

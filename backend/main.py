@@ -1,5 +1,6 @@
 import os
 import secrets
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date as Date
@@ -22,6 +23,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as AnyHTTPException
@@ -75,7 +77,10 @@ allowed_origins = [
     if value.strip()
 ]
 server_log.start("api")
-app = FastAPI(title="FitnessBridge", lifespan=lifespan)
+# No public description of the API: it is a map for bots.
+app = FastAPI(title="FitnessBridge", lifespan=lifespan, openapi_url=None)
+# Inside CORS, so the web app can read a refusal.
+app.add_middleware(mcp_server.BearerAuthASGI, api_token=token, open_paths=("/health",))
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
@@ -126,10 +131,17 @@ api = APIRouter(prefix="/api/v1", dependencies=[Depends(authorize)])
 connection = Depends(db.session, scope="function")
 
 
+healthy_until = 0.0
+
+
 @app.get("/health")
 def health():
-    with db.engine.connect() as conn:
-        conn.execute(select(db.goals).limit(1))
+    # Open to anyone, so the database hears of it at most every 5 seconds.
+    global healthy_until
+    if time.monotonic() >= healthy_until:
+        with db.engine.connect() as conn:
+            conn.execute(select(db.goals).limit(1))
+        healthy_until = time.monotonic() + 5
     return {"status": "ok"}
 
 
@@ -668,9 +680,9 @@ class BluetoothSample(s.Model):
     metric: Literal["heartRate", "hrv"]
     start: s.AwareDatetime
     end: s.AwareDatetime
-    source: str = "Helio Bluetooth"
+    source: Annotated[str, Field(min_length=1, max_length=512)] = "Helio Bluetooth"
     unit: str
-    value: float
+    value: Annotated[float, Field(ge=0, le=10000)]
 
 
 @api.post("/bluetooth/samples")
