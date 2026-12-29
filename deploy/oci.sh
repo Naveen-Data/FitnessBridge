@@ -36,6 +36,8 @@ mv -f "$tmp_env" "$env_file"
 trap - EXIT
 compose=(docker compose --project-name fitnessbridge --env-file "$env_file"
   -f compose.oci.yaml)
+# Docker makes the log folder as root; the app runs as "coach". Logs are never worth failing a deploy for.
+"${compose[@]}" run --rm --no-deps -T --user root --entrypoint "" api sh -c 'chown coach:coach /logs && chmod 755 /logs' </dev/null || echo "Log folder not ready."
 if ! "${compose[@]}" up -d --no-build --wait --wait-timeout 120; then
   "${compose[@]}" logs --tail 60 api 2>&1 | python3 -c '
 import os, sys, urllib.parse

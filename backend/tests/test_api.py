@@ -1,5 +1,7 @@
 import importlib.util
 import json
+import logging
+import os
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -8,12 +10,14 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.exc import OperationalError
 
 import db
 import main
 import mcp_server
 import nutrition
 import orchestrator
+import server_log
 import zepp_sync
 
 
@@ -1200,3 +1204,34 @@ def test_zepp_token_from_the_app_is_checked_encrypted_and_catches_up(client, mon
     # A changed API token cannot read it, so the deployed one is used again.
     monkeypatch.setenv("API_TOKEN", "x" * 32)
     assert zepp_sync._login() == ("old-deployed-token", "42")
+
+
+def test_server_log_names_the_fault_and_nothing_private(client, monkeypatch, tmp_path):
+    names = ("fitnessbridge", "uvicorn", "zepp.scheduler")
+    before = {name: list(logging.getLogger(name).handlers) for name in names}
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    try:
+        server_log.start("api")
+        client.get("goals")
+        client.get("nutrition/barcode/3017620422003x")
+        stranger = client.get("http://test/wp-login-secret").status_code
+
+        def broken(*args, **kwargs):
+            raise OperationalError("select secret-weight", {"weight": 81.5}, ValueError("secret-weight"))
+
+        monkeypatch.setattr(main, "daily", broken)
+        assert client.get("daily").status_code == 503
+        written = (tmp_path / "api.log").read_text()
+    finally:
+        for name in names:
+            for handler in set(logging.getLogger(name).handlers) - set(before[name]):
+                logging.getLogger(name).removeHandler(handler)
+                handler.close()
+        server_log.log.propagate = True
+    lines = [json.loads(line) for line in written.splitlines()]
+    assert [(line["route"], line["status"]) for line in lines if "route" in line] == [
+        ("/api/v1/goals", 200), ("/api/v1/nutrition/barcode/{code}", 422), ("(no such page)", stranger), ("/api/v1/daily", 503),
+    ]
+    fault = next(line for line in lines if "error" in line)
+    assert fault["error"][0]["type"] == "OperationalError" and "broken" in fault["error"][0]["at"][-1]
+    assert not any(private in written for private in ("secret", "81.5", "3017620422003", os.environ["API_TOKEN"]))

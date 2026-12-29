@@ -30,6 +30,7 @@ import db
 import mcp_server
 import nutrition as nutrition_service
 import schemas as s
+import server_log
 import targets as intake
 import zepp_status
 from analytics import bounds, daily, history, sleep_bounds, sleep_by_day
@@ -71,6 +72,7 @@ allowed_origins = [
     ).split(",")
     if value.strip()
 ]
+server_log.start("api")
 app = FastAPI(title="FitnessBridge", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
@@ -85,6 +87,7 @@ app.add_middleware(
     ],
     expose_headers=["Mcp-Session-Id", "Mcp-Protocol-Version"],
 )
+app.add_middleware(server_log.RequestLog)
 
 
 @app.exception_handler(RequestValidationError)
@@ -100,6 +103,7 @@ def invalid(request: Request, exc: RequestValidationError):
 
 @app.exception_handler(SQLAlchemyError)
 def unavailable(request: Request, exc: SQLAlchemyError):
+    server_log.log.error("Database unavailable", extra={"facts": {"error": server_log.fault(exc)}})
     return JSONResponse(status_code=503, content={"detail": "Database unavailable"})
 
 
