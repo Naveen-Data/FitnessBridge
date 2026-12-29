@@ -303,6 +303,16 @@ def test_label_photo_gives_values_to_check(client, monkeypatch):
     fake_ai(monkeypatch, said(json.dumps({**label, "calories": 1670, "barcode": "3017620422008"})))
     doubtful = client.post("nutrition/label", json=photo).json()
     assert "397 kcal" in doubtful["warnings"][0] and doubtful["barcode"] is None
+    # Both columns: the serving comes from its own field, else from comparing them.
+    whey = {**label, "calories": 390, "protein": 78, "carbs": 8, "fat": 5, "servingName": "scoop",
+            "servingCalories": 129, "servingProtein": 25.7, "servingCarbs": 2.6, "servingFat": 1.7}
+    for printed, size, warning in ((33, 33, None), (None, 33, "worked out"), (60, 60, "about 33 g, not 60 g")):
+        fake_ai(monkeypatch, said(json.dumps({**whey, "servingG": printed})))
+        both = client.post("nutrition/label", json=photo).json()
+        assert (both["servingG"], both["servingName"], both["per"], both["calories"]) == (size, "scoop", "100", 390)
+        assert warning in both["warnings"][0] if warning else both["warnings"] == []
+    fake_ai(monkeypatch, said(json.dumps({**label, "servingG": None})))
+    assert "serving size was not found" in client.post("nutrition/label", json=photo).json()["warnings"][0]
     fake_ai(monkeypatch, said(json.dumps({**label, "readable": False})))
     failed = client.post("nutrition/label", json=photo)
     assert failed.status_code == 502 and "try again" in failed.json()["detail"]
