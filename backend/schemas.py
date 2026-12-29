@@ -132,11 +132,12 @@ class CustomNutritionFood(Model):
         return self
 
 
+Photo = Annotated[str, Field(pattern=r"^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$", max_length=4_000_000)]
+
+
 class Label(Model):
     # Photos of one packet as data URLs, at most about 3 MB each.
-    photos: list[Annotated[str, Field(pattern=r"^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$", max_length=4_000_000)]] = Field(
-        min_length=1, max_length=3
-    )
+    photos: list[Photo] = Field(min_length=1, max_length=3)
 
 
 class UsualFood(Model):
@@ -149,6 +150,22 @@ class Spoken(Model):
     text: Annotated[str, Field(min_length=2, max_length=600)]
     # Foods the user logs often, so "two rotis" means their roti.
     usual: list[UsualFood] = Field(default_factory=list, max_length=40)
+
+
+class Capture(Model):
+    text: Annotated[str, Field(max_length=1000)] = ""
+    photos: list[Photo] = Field(default_factory=list, max_length=3)
+    usual: list[UsualFood] = Field(default_factory=list, max_length=40)
+    # Names the app knows, so the same exercise keeps one history.
+    exercises: list[Name] = Field(default_factory=list, max_length=300)
+    expect: Literal["any", "workout"] = "any"
+    timeZone: Zone = "UTC"
+
+    @model_validator(mode="after")
+    def validate_content(self):
+        if len(self.text) < 2 and not self.photos:
+            raise ValueError("Say something or add a photo")
+        return self
 
 
 class LogEntry(Model):

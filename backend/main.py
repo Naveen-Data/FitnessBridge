@@ -25,6 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 import ai
+import capture
 import db
 import mcp_server
 import nutrition as nutrition_service
@@ -267,6 +268,17 @@ def label(item: s.Label):
 def spoken(item: s.Spoken):
     try:
         return nutrition_service.spoken(item.text, [food.model_dump(exclude_none=True) for food in item.usual])
+    except ai.AIError as exc:
+        raise HTTPException(502, str(exc)) from None
+
+
+@api.post("/capture")
+def capture_entry(item: s.Capture):
+    try:
+        return capture.read(
+            item.text, item.photos, [food.model_dump(exclude_none=True) for food in item.usual], item.exercises, item.expect,
+            datetime.now(ZoneInfo(item.timeZone)).strftime("%A %Y-%m-%d %H:%M"),
+        )
     except ai.AIError as exc:
         raise HTTPException(502, str(exc)) from None
 

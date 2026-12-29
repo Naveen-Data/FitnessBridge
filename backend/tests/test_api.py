@@ -281,8 +281,39 @@ def test_spoken_food_uses_known_values_only(client, monkeypatch):
     assert (unknown["food"], unknown["grams"], unknown["others"]) == (None, None, [])
     fake_ai(monkeypatch, said(json.dumps({"foods": []})))
     nothing = client.post("nutrition/spoken", json=body)
-    assert nothing.status_code == 502 and "No food was heard" in nothing.json()["detail"]
+    assert nothing.status_code == 502 and "No food was found" in nothing.json()["detail"]
     assert client.post("nutrition/spoken", json={"text": "x" * 601}).status_code == 422
+
+
+def test_capture_reads_a_workout_a_meal_or_a_question(client, monkeypatch):
+    photo = "data:image/jpeg;base64,AAAA"
+    nothing = {"kind": "unclear", "daysAgo": 0, "mealType": None, "foods": [], "workout": {"activityType": None, "exercises": []}}
+    lift = {"count": 3, "reps": 10, "repsRight": None, "weightKg": 60, "setType": "normal"}
+    session = {**nothing, "kind": "workout", "daysAgo": 1, "workout": {
+        "activityType": "strength", "startTime": "18:30", "durationMin": 55, "distanceKm": None, "maxHeartRate": 900,
+        "exercises": [{"name": "Bench press", "sets": [lift, {**lift, "count": 1, "reps": None, "weightKg": -4, "setType": "odd"}]}, {"name": "", "sets": []}],
+    }}
+    sent = fake_ai(monkeypatch, said(json.dumps(session)))
+    found = client.post("capture", json={"text": "bench", "photos": [photo], "exercises": ["Bench press"], "expect": "workout"}).json()
+    assert found == {"kind": "workout", "daysAgo": 1, "workout": {
+        "activityType": "strength", "startTime": "18:30", "measures": {"durationMin": 55},
+        "exercises": [{"name": "Bench press", "sets": [{"reps": 10, "weight": 60, "setType": "normal"}] * 3 + [{"reps": None, "weight": None, "setType": "normal"}]}],
+    }}
+    content = sent[0]["input"][0]["content"]
+    assert content[0]["image_url"] == photo and json.loads(content[1]["text"])["exercises"] == ["Bench press"]
+    assert client.get("workouts").json() == []  # nothing is saved before the user has checked it
+
+    meal = {**nothing, "kind": "food", "mealType": "lunch", "foods": [{"said": "two rotis", "search": "roti", "grams": 80, "usual": 0}]}
+    fake_ai(monkeypatch, said(json.dumps(meal)))
+    body = {"text": "two rotis", "usual": [{"name": "Roti", "servingG": 40}]}
+    found = client.post("capture", json=body).json()
+    assert (found["kind"], found["mealType"], found["foods"][0]["usual"], found["foods"][0]["grams"]) == ("food", "lunch", 0, 80)
+    assert client.post("capture", json={**body, "expect": "workout"}).status_code == 502
+
+    fake_ai(monkeypatch, said(json.dumps({**nothing, "kind": "question"})))
+    assert client.post("capture", json={"text": "how did I sleep"}).json() == {"kind": "question", "daysAgo": 0}
+    assert client.post("capture", json={"photos": [photo]}).status_code == 502
+    assert client.post("capture", json={}).status_code == 422
 
 
 def test_label_photo_gives_values_to_check(client, monkeypatch):
