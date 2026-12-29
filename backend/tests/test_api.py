@@ -1476,3 +1476,97 @@ def test_backup_brings_back_what_was_typed_and_not_the_zepp_login(client):
     with db.engine.connect() as conn:
         assert set(conn.scalars(select(db.logs.c.kind))) == {"nutrition", "workouts", "zepp_deleted", "zepp_steps"}
     assert client.post("nutrition", json=meal).status_code == 200  # new entries still get a free number
+
+
+def lifts(name, *sets, side=False):
+    return {"name": name, "sets": [
+        {"weight": weight, "reps": reps, "setType": kind[0] if kind else "normal", **({"repsRight": reps} if side else {})}
+        for weight, reps, *kind in sets
+    ]}
+
+
+LEGS = [
+    lifts("Bulgarian split squat", (15, 12, "warm_up"), (30, 10), (40, 5), side=True),
+    lifts("Leg press", (70, 12, "warm_up"), (140, 9), (180, 6)),
+    lifts("Leg extension", (35, 12), (45, 12), (60, 7), (25, 16, "drop_set")),
+    lifts("Leg curl", (40, 13), (50, 10), (60, 6), (25, 15, "drop_set")),
+    lifts("Hanging Leg Raises", (0, 11), (0, 11), (0, 8)),
+]
+PUSH = [
+    lifts("Incline dumbbell press", (25, 12), (35, 12), (35, 9), (35, 6)),
+    lifts("Dumbbell bench press", (25, 13), (35, 11), (35, 8), (35, 11)),
+    lifts("High to low cable fly", (20, 12), (20, 12), (30, 5), (30, 6)),
+]
+
+
+def train(client, date, exercises):
+    return client.post("workouts", json={"date": date, "name": "Gym", "duration": 100, "exercises": exercises}).json()["id"]
+
+
+def reviewed(client, ident, **params):
+    reply = client.get(f"workouts/{ident}/review", params=params).json()
+    return reply, {part["title"]: "\n".join(part["lines"]) for part in reply["sections"]}
+
+
+def test_workout_review_finds_what_a_coach_would(client):
+    for day in range(20, 30):
+        tired = day >= 28
+        body = {"date": f"2026-04-{day}", "name": "Food", "calories": 2000, "protein": 100}
+        client.post("nutrition", json=body)
+        at = f"2026-04-{day}T06:00:00Z"
+        for metric, unit, value in (("hrv", "ms", 57 if tired else 82), ("restingHeartRate", "bpm", 60 if tired else 55)):
+            row = {**sample(metric=metric, unit=unit, value=value), "start": at, "end": at}
+            assert sync(client, metric, [row]).status_code == 200
+    legs, push = train(client, "2026-04-28", LEGS), train(client, "2026-04-29", PUSH)
+
+    reply, parts = reviewed(client, legs)
+    assert reply["summary"].startswith("15 working sets · ")
+    assert "Leg press, 180 kg × 6" in parts["Went well"] and "First time" in parts["Went well"]
+    assert "split squat: 30 to 40 kg was a big jump. Reps fell from 10 to 5" in parts["To improve"]
+    assert "Hamstrings got 4 sets this week against 8" in parts["To improve"]
+    assert "Leg press" not in parts["To improve"]
+    assert "Bulgarian split squat: 30 kg, 3 sets of 8–12 reps each side." in parts["Next time"]
+    assert "Leg press: 140 kg, 3 sets of 8–12" in parts["Next time"]
+    assert "Leg extension: 45 kg, 3 sets of 8–15" in parts["Next time"]
+    assert "Hanging Leg Raises: 3 sets, aiming for 12 reps" in parts["Next time"]
+    assert "more tired than usual" in parts["Next time"]
+    assert "HRV was 57 ms, below your usual 82" in parts["Recovery and food"]
+
+    _, parts = reviewed(client, push)
+    assert "Incline dumbbell press: reps fell from 12 to 6 at 35 kg. Rest 2–3 minutes" in parts["To improve"]
+    assert "20 to 30 kg was a big jump. Reps fell from 12 to 5" in parts["To improve"]
+    assert "Dumbbell bench press" not in parts["To improve"]
+    assert "12 sets for chest in one session" in parts["To improve"]
+    assert "High to low cable fly: 20 kg" in parts["Next time"]
+    assert parts["Sets this week"].startswith("chest 12, ") and "quadriceps 8" in parts["Sets this week"]
+
+
+def test_workout_review_compares_with_last_time_and_moves_the_weight_up(client):
+    train(client, "2026-04-01", [lifts("Bench press", (60, 10)), lifts("Squat", (100, 8)), lifts("Pull-up", (0, 8))])
+    second = train(client, "2026-04-08", [
+        {"name": "Bench press", "sets": [{"weight": 60, "reps": reps, "restSeconds": 45} for reps in (12, 12, 12)]},
+        {"name": "squat", "sets": [{"weight": 90, "reps": reps, "restSeconds": 45} for reps in (8, 5)]},
+        lifts("Pull-up", (5, 6)),
+    ])
+    _, parts = reviewed(client, second)
+    assert parts["Went well"] == "Bench press: new best, 60 kg × 12. Last time 60 kg × 10."
+    assert "Bench press: go up to about 65 kg, 3 sets of 8 reps or more." in parts["Next time"]
+    assert "squat: down from 100 kg × 8 to 90 kg × 8." in parts["To improve"]
+    assert "You rested about 0:45 between them. Rest 2–3 minutes." in parts["To improve"]
+    assert "more tired" not in parts["Next time"]  # nothing recorded is not bad recovery
+    empty = client.post("workouts", json={"date": "2026-04-08", "name": "Run", "activityType": "running"}).json()["id"]
+    assert client.get(f"workouts/{empty}/review").status_code == 422
+    assert client.get("workouts/999999/review").status_code == 404
+
+
+def test_workout_review_is_explained_once_and_reaches_the_coach(client, monkeypatch):
+    ident = train(client, "2026-04-28", LEGS)
+    assert "advice" not in reviewed(client, ident, explain=True)[0]
+    sent = fake_ai(monkeypatch, 429, said("Smaller jumps."), called("get_workout_review", workout_date="2026-04-28"), said("Good."))
+    assert "limit" in reviewed(client, ident, explain=True)[0]["notice"]
+    for _ in range(2):
+        assert reviewed(client, ident, explain=True)[0]["advice"] == "Smaller jumps."
+    assert len(sent) == 2 and "Leg press: 140 kg" in sent[1]["input"][0]["content"]
+    client.post("chat", json={"message": "How was my workout?"})
+    found = json.loads(sent[-1]["input"][-1]["output"])
+    assert found[0]["workout"] == "Gym" and "To improve" in [part["title"] for part in found[0]["sections"]]

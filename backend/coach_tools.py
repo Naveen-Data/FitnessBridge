@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 import db
 import targets
+import workout_review
 from analytics import history
 
 MAX_DAYS = 366
@@ -96,6 +97,17 @@ def get_workouts(start_date: str, end_date: str) -> list[dict]:
     return result[-200:]
 
 
+def get_workout_review(workout_date: str, time_zone: str = "UTC") -> list[dict]:
+    """How the strength workouts of one day went: drop-off between sets, change since last time, sets per muscle this
+    week, recovery and food that day, and the weight and reps to use next for each exercise."""
+    day = date.fromisoformat(workout_date)
+    with db.engine.begin() as conn:
+        db.lock(conn)
+        rows = conn.execute(select(db.logs).where(db.logs.c.kind == "workouts", db.logs.c.date == day).order_by(db.logs.c.id)).all()
+        reviews = [(row, workout_review.for_workout(conn, row, ZoneInfo(time_zone))) for row in rows]
+    return [{"workout": row.data.get("name"), **found} for row, found in reviews if found]
+
+
 def get_exercise_history(exercise: str, start_date: str, end_date: str) -> dict:
     """Every set of one exercise by day, written reps x kg, with the estimated one-rep max.
 
@@ -137,7 +149,7 @@ def get_profile() -> dict:
         return _known(targets.apply(conn, _goals(conn)))
 
 
-FUNCTIONS = (get_days, get_workouts, get_exercise_history, get_food_log, get_profile)
+FUNCTIONS = (get_days, get_workouts, get_workout_review, get_exercise_history, get_food_log, get_profile)
 
 
 def for_coach(time_zone):
@@ -148,6 +160,7 @@ def for_coach(time_zone):
     }
     fields = {
         "get_days": dates, "get_workouts": dates, "get_food_log": dates, "get_profile": {},
+        "get_workout_review": {"workout_date": {"type": "string", "description": "YYYY-MM-DD; get_workouts lists the days"}},
         "get_exercise_history": {
             "exercise": {"type": "string", "description": "Part of the name, such as 'bench'. Empty lists all names."},
             **dates,
@@ -157,6 +170,11 @@ def for_coach(time_zone):
     def days(start_date, end_date):
         return get_days(start_date, end_date, time_zone)
 
+    def reviewed(workout_date):
+        return get_workout_review(workout_date, time_zone)
+
+    in_zone = {"get_days": days, "get_workout_review": reviewed}
+
     return {
         function.__name__: ({
             "type": "function", "name": function.__name__, "description": function.__doc__, "strict": True,
@@ -164,6 +182,6 @@ def for_coach(time_zone):
                 "type": "object", "properties": fields[function.__name__],
                 "required": list(fields[function.__name__]), "additionalProperties": False,
             },
-        }, days if function is get_days else function)
+        }, in_zone.get(function.__name__, function))
         for function in FUNCTIONS
     }

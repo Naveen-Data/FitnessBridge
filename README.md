@@ -157,6 +157,7 @@ When AI is on, OpenAI (or the address in `COACH_URL`) receives:
 
 - your question as you wrote it, and earlier turns of the conversation
 - the figures the coach looks up to answer it, such as sleep, workouts, meals, weight, age and sex
+- the review of a strength workout, when you open it in the app
 - the text and photos you send for logging, with names of foods and exercises you use often
 
 Use stops for the day at 200,000 tokens and starts again at midnight UTC. The app shows how much is used.
@@ -173,6 +174,7 @@ If Langfuse is set up, it receives the same questions, looked-up figures and ans
 - **Sleep:** a night runs from 6 PM to 6 PM and belongs to the day you wake up. Awake time does not count.
 - **Workouts:** records of one session from the app, Zepp and Apple Health are combined when their times overlap. Sessions whose times do not overlap cannot be merged by hand.
 - **Daily calories:** resting energy × 1.2, plus what the day's workouts burned, adjusted for the goal: −500 kcal to lose weight, +250 to build muscle, +400 to gain weight. Strength sessions count for at most 5 kcal per kg an hour, because bands read lifting high. Resting energy uses the Mifflin-St Jeor formula once height, age and sex are known, and 24 kcal per kg until then.
+- **Workout review:** the server works out everything in it, and the AI only explains it. It compares each exercise with last time, points out falling reps and big weight jumps, and counts the week's sets per muscle. HRV, resting heart rate and sleep are held against your own last 14 days. For next time it adds reps first, up to 12 (15 for small moves), then weight.
 - **Macros:** protein is 1.6 to 2.0 g per kg depending on the goal, fat is a quarter of the calories, and carbs are the rest.
 - **Food search:** foods you have eaten come first, most often eaten on top. Then the Indian food table, your own foods and saved results, then Open Food Facts and USDA. Everything those two find is saved, so the same search is answered from the database next time.
 

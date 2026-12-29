@@ -36,6 +36,7 @@ import nutrition as nutrition_service
 import schemas as s
 import server_log
 import targets as intake
+import workout_review
 import zepp_status
 from analytics import bounds, daily, history, sleep_bounds, sleep_by_day
 from orchestrator import converse, orchestrate, report
@@ -359,6 +360,25 @@ def update_workout(workout_id: int, item: s.Workout, conn=connection):
     )
     conn.execute(db.summaries.delete().where(db.summaries.c.date.in_({existing.date, item.date})))
     return {"id": workout_id, **merged, "editable": True}
+
+
+@api.get("/workouts/{workout_id}/review")
+def review_workout(workout_id: int, timeZone: s.Zone = "UTC", explain: bool = False):
+    # Not the usual connection: its lock would be held while the AI answers.
+    with db.engine.begin() as conn:
+        db.lock(conn)
+        row = conn.execute(select(db.logs).where(db.logs.c.kind == "workouts", db.logs.c.id == workout_id)).first()
+        if row is None:
+            raise HTTPException(404, "Workout not found")
+        found = workout_review.for_workout(conn, row, ZoneInfo(timeZone))
+    if found is None:
+        raise HTTPException(422, "Only workouts with exercises can be reviewed")
+    if explain and ai.enabled():
+        try:
+            found["advice"] = workout_review.explain(workout_review.as_text(found))
+        except ai.AIError as exc:
+            found["notice"] = str(exc)
+    return found
 
 
 @api.post("/workouts/merge")
