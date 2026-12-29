@@ -508,8 +508,13 @@ def spoken(text, usual):
         {"sentence": text, "usual": [{"number": index, **food} for index, food in enumerate(usual)]},
         "spoken_foods", SPOKEN_SCHEMA, "Spoken food",
     )
+    return {"foods": match(found.get("foods"), usual)}
+
+
+def match(heard, usual):
+    """Each food the AI heard or saw, with the closest one from the user's foods and the databases."""
     foods = []
-    for item in (found.get("foods") or [])[:SPOKEN_FOODS]:
+    for item in (heard or [])[:SPOKEN_FOODS]:
         grams, known = _number(item.get("grams")), item.get("usual")
         foods.append({
             "said": str(item.get("said") or item.get("search") or "")[:120],
@@ -519,7 +524,7 @@ def spoken(text, usual):
             "food": None, "others": [],
         })
     if not foods:
-        raise ai.AIError("No food was heard. Try again, for example: two rotis and a bowl of dal.")
+        raise ai.AIError("No food was found. Try again, for example: two rotis and a bowl of dal.")
 
     unknown = [index for index, item in enumerate(foods) if item["usual"] is None]
     if unknown:
@@ -543,7 +548,7 @@ def spoken(text, usual):
             if type(choice) is int and 0 <= choice < len(options):
                 foods[index]["food"] = options.pop(choice)
             foods[index]["others"] = options[:5]
-    return {"foods": foods}
+    return foods
 
 
 def _with_calories(foods):
