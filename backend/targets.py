@@ -15,6 +15,10 @@ PLANS = {
     "build_muscle": (250, 1.8),
     "gain_weight": (400, 1.6),
 }
+# Most a strength session may count for, in kcal per kg an hour. Bands read lifting high: the heart
+# stays fast between sets. The Compendium of Physical Activities has 3.5 for 8-15 reps, 6 for vigorous.
+# ponytail: one figure for everyone; raise or lower it if weight does not follow the goal.
+STRENGTH_CAP = 5
 
 
 def resting_energy(weight, height=None, age=None, sex=None):
@@ -51,6 +55,15 @@ def apply(conn, stored):
     return {**stored, **_intake(stored, weight), "currentWeight": weight}
 
 
+def _burned(workout, weight, per_minute):
+    """What one workout burned beyond resting, which the base already has."""
+    calories = float((workout.get("activityData") or {}).get("calories") or 0)
+    minutes = workout.get("duration") or 0
+    if minutes and workout.get("activityType", "strength") == "strength":
+        calories = min(calories, STRENGTH_CAP * weight * minutes / 60)
+    return max(0, calories - per_minute * minutes)
+
+
 def per_day(conn, days, stored):
     """Give each day the base intake plus what its workouts burned. Worked out on reading, never cached."""
     known = stored.get("goalType") in PLANS
@@ -65,13 +78,11 @@ def per_day(conn, days, stored):
         if not known or not day.get("weight"):
             continue
         per_minute = resting_energy(day["weight"], stored.get("heightCm"), stored.get("age"), stored.get("sex")) / 1440
-        # A workout's calories include resting energy, which the base already has.
-        burned = sum(
-            max(0, float((item.get("activityData") or {}).get("calories") or 0) - per_minute * (item.get("duration") or 0))
-            for item in trained[day["date"]]
-        )
+        burned = sum(_burned(item, day["weight"], per_minute) for item in trained[day["date"]])
         # The band's total for the day is the ceiling, so two records of one session cannot count twice.
         if day.get("activeCalories") is not None:
             burned = min(burned, day["activeCalories"])
         day["targets"] = _intake(stored, day["weight"], burned)
+        # So the app can say why a goal went up.
+        day["targets"]["workoutCalories"] = day["targets"]["calories"] - _intake(stored, day["weight"])["calories"]
     return days

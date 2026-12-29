@@ -1157,12 +1157,18 @@ def test_a_workout_raises_only_its_own_day(client):
 
     def intakes():
         days = client.get("trends", params={"days": 7, "date": "2026-04-21"}).json()
-        return [day["targets"] and day["targets"]["calories"] for day in days[-4:]]
+        return [day["targets"] and (day["targets"]["calories"], day["targets"]["workoutCalories"]) for day in days[-4:]]
 
     assert intakes() == [None] * 4
     client.put("goals", json={"goalType": "build_muscle", "heightCm": 180, "age": 30, "sex": "male"})
-    # 1.2 x 1780 + 250, plus 1178 less the 178 resting kcal of those 144 minutes, at most the day's total.
-    assert intakes() == [2390, 3390, 2390, 3490]
+    # 1.2 x 1780 + 250, plus the strength cap of 5 x 80 kg x 2.4 h less the 178 resting kcal of those
+    # 144 minutes, at most the day's total.
+    assert intakes() == [(2390, 0), (3170, 780), (2390, 0), (3490, 1100)]
+    # Only strength is capped: a run keeps what the band measured.
+    with db.engine.begin() as conn:
+        conn.execute(db.logs.insert().values(kind="workouts", date="2026-04-20", data={
+            **workout, "date": "2026-04-20", "activityType": "running", "duration": 30, "activityData": {"calories": 400}}))
+    assert intakes()[2] == (2750, 360)
     assert client.get("goals").json()["calories"] == 2390
 
 
