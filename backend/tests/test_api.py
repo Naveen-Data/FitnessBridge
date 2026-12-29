@@ -227,7 +227,7 @@ def test_coach_tools_use_corrected_days_and_shorten_long_ranges(client):
 
 def test_barcode_finds_own_food_then_open_food_facts(client, monkeypatch):
     asked = []
-    product = {"code": "8901058000290", "product_name": "Noodles", "brands": "Maggi", "nutriments": {"energy-kcal_100g": 384}}
+    product = {"code": "8901058000290", "product_name": "Noodles", "brands": "Maggi", "nutriments": {"energy-kcal_100g": 384, "sugars_100g": 2.5}}
 
     def get(url, **kwargs):
         asked.append(url)
@@ -238,6 +238,14 @@ def test_barcode_finds_own_food_then_open_food_facts(client, monkeypatch):
     assert client.get("nutrition/barcode/8901058000290").json()["food"]["name"] == "Noodles"
     assert client.get("nutrition/barcode/8901058000290").json()["food"]["brand"] == "Maggi"
     assert len(asked) == 1
+    # A row from before sugar was kept is fetched again; without an answer the saved one still serves.
+    old = {"nutrients": {"caloriesKcal": 384, "micronutrients": {}}, "data": {}}
+    with db.engine.begin() as conn:
+        conn.execute(db.nutrition_food.update().values(old))
+    code, product["code"] = product["code"], ""
+    assert client.get("nutrition/barcode/8901058000290").json()["food"]["name"] == "Noodles"
+    product["code"] = code
+    assert client.get("nutrition/barcode/8901058000290").json()["food"]["nutrients"]["micronutrients"] == {"sugarG": 2.5}
     assert client.get("nutrition/barcode/0012345678905").json() == {"sourceId": "barcode:12345678905", "food": None}
     body = {"name": "Oat bar", "brand": "Local", "nutrientsPer100g": {"caloriesKcal": 400}, "servingG": 40}
     client.post("nutrition/foods", json=body)
@@ -257,12 +265,14 @@ def test_label_photo_gives_values_to_check(client, monkeypatch):
     label = {
         "readable": True, "name": "Oat bar", "brand": "Local", "per": "100", "servingG": 40,
         "calories": 400, "protein": 10, "carbs": 60, "fat": 13, "fiber": None,
+        "sugar": 21, "saturatedFat": 0, "sodium": None,
         "barcode": "3 017620 422003",
     }
     sent = fake_ai(monkeypatch, said(json.dumps(label)))
     found = client.post("nutrition/label", json=photo).json()
     assert (found["name"], found["per"], found["servingG"], found["warnings"]) == ("Oat bar", "100", 40, [])
     assert found["barcode"] == "3017620422003"
+    assert found["micronutrients"] == {"sugarG": 21, "saturatedFatG": 0}
     assert sent[0]["input"][0]["content"][0]["image_url"] == photo["photos"][0]
     fake_ai(monkeypatch, said(json.dumps({**label, "calories": 1670, "barcode": "3017620422008"})))
     doubtful = client.post("nutrition/label", json=photo).json()
