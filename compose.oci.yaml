@@ -57,6 +57,7 @@ services:
       TZ: Asia/Kolkata
       LOG_DIR: /logs
       OCI_LOG_ID: ${OCI_LOG_ID:-}
+      OCI_BACKUP_BUCKET: ${OCI_BACKUP_BUCKET:-}
     volumes:
       - /var/log/fitnessbridge:/logs
     logging: *console

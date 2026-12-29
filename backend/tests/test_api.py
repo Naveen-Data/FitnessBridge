@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.exc import OperationalError
 
+import backup
 import db
 import log_sender
 import main
@@ -1389,3 +1390,45 @@ def test_bots_cannot_fill_the_log(client, server_lines, monkeypatch):
     lines = [line for line in server_lines()[1] if line["message"] == "request"]
     assert [line["status"] for line in lines] == [401] * server_log.STRANGERS + [200, 401]
     assert lines[-1]["leftOut"] == 50 - server_log.STRANGERS and lines[-1]["reason"] == "Authentication required"
+
+
+def _wipe():
+    with db.engine.begin() as conn:
+        for table in reversed(db.metadata.sorted_tables):
+            conn.execute(table.delete())
+
+
+def test_backup_brings_back_what_was_typed_and_not_the_zepp_login(client):
+    client.put("goals", json={"goalType": "maintain", "heightCm": 175.5})
+    meal = {"date": day, "name": "Dal – दाल", "calories": 301.7, "notes": 'a "quoted" line\nand 50% more'}
+    assert client.post("nutrition", json=meal).status_code == 200
+    client.post("nutrition/foods", json={"name": "Chikki", "barcode": "3017620422003", "nutrientsPer100g": {"caloriesKcal": 480.25}})
+    client.post("workouts", json={"date": day, "name": "Legs", "startedAt": day + "T10:00:00Z", "duration": 45,
+                                  "exercises": [{"name": "Squat", "sets": [{"reps": 5, "weight": 82.5}]}]})
+    sync(client, "weight", [sample(metric="weight", unit="kg", value=81.35)])
+    sync(client, "heartRate", [sample(metric="heartRate", unit="bpm", value=61)])
+    with db.engine.begin() as conn:
+        for kind in ("zepp_deleted", "zepp_login", "zepp_steps"):
+            conn.execute(db.logs.insert().values(kind=kind, date=date(2026, 3, 8), data={"sourceId": "77"}))
+        conn.execute(db.nutrition_content.insert().values({"Dish Name": "Poha", "Folate (µg)": 1.1}))
+
+    def seen():
+        rows = [client.get(path).json() for path in ("goals", "nutrition", "workouts", "weights", "nutrition/barcode/3017620422003")]
+        return json.loads(json.dumps(rows), object_hook=lambda item: {key: value for key, value in item.items() if key != "id"})
+
+    before, (copy, counts) = seen(), backup.make()
+    assert counts == {"logs": 3, "goals": 1, "nutrition_food": 1, "indian_food_nutrition_processed": 1, "samples": 1}
+    with pytest.raises(SystemExit):
+        backup.restore(copy)  # there is something here to lose
+    assert seen() == before
+
+    _wipe()
+    with db.engine.begin() as conn:  # a new server has already asked Zepp
+        conn.execute(db.logs.insert().values(kind="zepp_steps", date=date(2026, 3, 8), data={"steps": 1}))
+        conn.execute(db.logs.insert().values(kind="workouts", date=date(2026, 3, 8), data={"source": "zepp", "sourceId": "77", "name": "x"}))
+    assert backup.restore(copy) == counts
+    assert seen() == before
+    assert backup.make()[1] == counts
+    with db.engine.connect() as conn:
+        assert set(conn.scalars(select(db.logs.c.kind))) == {"nutrition", "workouts", "zepp_deleted", "zepp_steps"}
+    assert client.post("nutrition", json=meal).status_code == 200  # new entries still get a free number
