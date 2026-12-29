@@ -259,6 +259,32 @@ def test_barcode_finds_own_food_then_open_food_facts(client, monkeypatch):
     assert client.get("nutrition/barcode/abc").status_code == 422
 
 
+def test_spoken_food_uses_known_values_only(client, monkeypatch):
+    for name, kcal in (("Dal tadka", 110), ("Dal makhani", 150)):
+        client.post("nutrition/foods", json={"name": name, "nutrientsPer100g": {"caloriesKcal": kcal}})
+    monkeypatch.setattr(nutrition, "search_open_food_facts", lambda query: [])
+    monkeypatch.delenv("USDA_FDC_API_KEY", raising=False)
+    monkeypatch.delenv("USDA_API_KEY", raising=False)
+    body = {"text": "two rotis dal and a zorblax", "usual": [{"name": "Roti", "servingG": 40, "servingName": "roti"}]}
+    heard = {"foods": [
+        {"said": "two rotis", "search": "roti", "grams": 80, "usual": 0},
+        {"said": "dal", "search": "dal", "grams": 200, "usual": 7},
+        {"said": "a zorblax", "search": "zorblax", "grams": -5, "usual": None},
+    ]}
+    sent = fake_ai(monkeypatch, said(json.dumps(heard)), said(json.dumps({"picks": [{"food": 1, "choice": 1}, {"food": 2, "choice": 9}]})))
+    roti, dal, unknown = client.post("nutrition/spoken", json=body).json()["foods"]
+    assert (roti["usual"], roti["grams"], roti["food"]) == (0, 80, None)
+    offered = json.loads(sent[1]["input"][0]["content"][0]["text"])
+    assert [item["food"] for item in offered] == [1]
+    assert (dal["usual"], dal["food"]["name"]) == (None, offered[0]["candidates"][1]["name"])
+    assert [food["name"] for food in dal["others"]] == [offered[0]["candidates"][0]["name"]]
+    assert (unknown["food"], unknown["grams"], unknown["others"]) == (None, None, [])
+    fake_ai(monkeypatch, said(json.dumps({"foods": []})))
+    nothing = client.post("nutrition/spoken", json=body)
+    assert nothing.status_code == 502 and "No food was heard" in nothing.json()["detail"]
+    assert client.post("nutrition/spoken", json={"text": "x" * 601}).status_code == 422
+
+
 def test_label_photo_gives_values_to_check(client, monkeypatch):
     photo = {"photos": ["data:image/jpeg;base64,AAAA"]}
     assert client.post("nutrition/label", json=photo).status_code == 502

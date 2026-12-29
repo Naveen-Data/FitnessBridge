@@ -152,19 +152,24 @@ def _answer(instructions, messages, tools, record):
     raise AIError("The AI took too long. Try a simpler question.")
 
 
-def read_images(instructions, images, name, schema):
-    """What the pictures show, as an object of the given JSON schema."""
-    with ai_log.question("Label reading", f"{len(images)} photos") as (record, result):
+def read(instructions, content, name, schema, title, logged, failed, timeout=40):
+    """What the content holds, as an object of the given JSON schema."""
+    with ai_log.question(title, logged) as (record, result):
         _check_limit()
         reply = _post({
             "instructions": instructions,
-            "input": [{"role": "user", "content": [
-                {"type": "input_image", "image_url": image, "detail": "high"} for image in images
-            ]}],
+            "input": [{"role": "user", "content": content}],
             "text": {"format": {"type": "json_schema", "name": name, "schema": schema, "strict": True}},
-        }, 40, record)
+        }, timeout, record)
         try:
             result["output"] = json.loads(_text(reply))
             return result["output"]
         except ValueError:
-            raise AIError("The label could not be read. Try a clearer photo.") from None
+            raise AIError(failed) from None
+
+
+def read_images(instructions, images, name, schema):
+    return read(
+        instructions, [{"type": "input_image", "image_url": image, "detail": "high"} for image in images],
+        name, schema, "Label reading", f"{len(images)} photos", "The label could not be read. Try a clearer photo.",
+    )

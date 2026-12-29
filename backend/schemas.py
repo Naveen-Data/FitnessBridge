@@ -139,6 +139,18 @@ class Label(Model):
     )
 
 
+class UsualFood(Model):
+    name: Name
+    servingG: Annotated[float, Field(gt=0, le=100000)] | None = None
+    servingName: Annotated[str, Field(max_length=40)] | None = None
+
+
+class Spoken(Model):
+    text: Annotated[str, Field(min_length=2, max_length=600)]
+    # Foods the user logs often, so "two rotis" means their roti.
+    usual: list[UsualFood] = Field(default_factory=list, max_length=40)
+
+
 class LogEntry(Model):
     requestId: Annotated[str, Field(min_length=1, max_length=160)] | None = None
 

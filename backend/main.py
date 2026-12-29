@@ -263,6 +263,14 @@ def label(item: s.Label):
         raise HTTPException(502, str(exc)) from None
 
 
+@api.post("/nutrition/spoken")
+def spoken(item: s.Spoken):
+    try:
+        return nutrition_service.spoken(item.text, [food.model_dump(exclude_none=True) for food in item.usual])
+    except ai.AIError as exc:
+        raise HTTPException(502, str(exc)) from None
+
+
 @api.post("/nutrition/foods")
 def custom_nutrition_food(item: s.CustomNutritionFood, conn=connection):
     return nutrition_service.save_custom(conn, item)
