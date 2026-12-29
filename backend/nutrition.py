@@ -55,6 +55,12 @@ def _usda_profile(food):
         1089: "ironMg",
         1162: "vitaminCMg",
         1177: "folateMcg",
+        2000: "sugarG",
+        1235: "addedSugarG",
+        1258: "saturatedFatG",
+        1257: "transFatG",
+        1253: "cholesterolMg",
+        1092: "potassiumMg",
     }
     for nutrient in food.get("foodNutrients", []):
         key = ids.get(nutrient.get("nutrientId"))
@@ -114,6 +120,12 @@ def _off_profile(nutrients):
         ("ironMg", "iron_100g", 1000),
         ("vitaminCMg", "vitamin-c_100g", 1000),
         ("folateMcg", "folates_100g", 1_000_000),
+        ("sugarG", "sugars_100g", 1),
+        ("addedSugarG", "added-sugars_100g", 1),
+        ("saturatedFatG", "saturated-fat_100g", 1),
+        ("transFatG", "trans-fat_100g", 1),
+        ("cholesterolMg", "cholesterol_100g", 1000),
+        ("potassiumMg", "potassium_100g", 1000),
     ):
         grams = _number(nutrients.get(field))
         micros[key] = round(grams * scale, 4) if grams is not None else None
@@ -146,7 +158,8 @@ def _off_food(product):
         "basis": "per_100g",
         "servingG": _number(product.get("serving_quantity")),
         "nutrients": profile,
-        "data": {"servingSize": product.get("serving_size")},
+        # Rows saved before sugar, saturated fat and the like were kept have no "detailed".
+        "data": {"servingSize": product.get("serving_size"), "detailed": True},
     }
 
 
@@ -340,7 +353,7 @@ def by_barcode(code):
     ).order_by(table.c.provider != "custom").limit(1)
     with db.engine.connect() as conn:
         row = conn.execute(known).first()
-    if row:
+    if row and (row.provider == "custom" or row.data.get("detailed")):
         return {"sourceId": ident, "food": _serialize(row)}
     try:
         response = httpx.get(
@@ -355,6 +368,8 @@ def by_barcode(code):
     if food:
         with db.engine.begin() as conn:
             food = _cache(conn, food)
+    elif row:
+        food = _serialize(row)
     return {"sourceId": ident, "food": food}
 
 
@@ -373,7 +388,17 @@ LABEL_FIELDS = {
     "carbs": _nullable("number", "Total carbohydrate in g"),
     "fat": _nullable("number", "Total fat in g"),
     "fiber": _nullable("number", "Dietary fibre in g"),
+    "sugar": _nullable("number", "Total sugars in g"),
+    "addedSugar": _nullable("number", "Added sugars in g"),
+    "saturatedFat": _nullable("number", "Saturated fat in g"),
+    "transFat": _nullable("number", "Trans fat in g"),
+    "cholesterol": _nullable("number", "Cholesterol in mg"),
+    "sodium": _nullable("number", "Sodium in mg. If only salt is printed, divide its weight by 2.5"),
     "barcode": _nullable("string", "Digits printed under the striped barcode, without spaces. Not a batch or licence number"),
+}
+LABEL_MICROS = {
+    "sugar": "sugarG", "addedSugar": "addedSugarG", "saturatedFat": "saturatedFatG", "transFat": "transFatG",
+    "cholesterol": "cholesterolMg", "sodium": "sodiumMg",
 }
 LABEL_SCHEMA = {
     "type": "object", "properties": LABEL_FIELDS, "required": list(LABEL_FIELDS), "additionalProperties": False,
@@ -413,7 +438,9 @@ def read_label(photos):
         # Fibre and sugar alcohols carry fewer calories, so allow a fair gap.
         if abs(kcal - main[0]) > max(25, 0.2 * main[0]):
             warnings.append(f"Protein, carbs and fat add up to about {round(kcal)} kcal, not {round(main[0])}. Check the numbers.")
+    micros = {key: _number(found.get(field)) for field, key in LABEL_MICROS.items()}
     return {
         "name": str(found.get("name") or "")[:120], "brand": str(found.get("brand") or "")[:240] or None,
-        "per": per, **values, "barcode": _valid_barcode(found.get("barcode")), "warnings": warnings,
+        "per": per, **values, "micronutrients": {key: value for key, value in micros.items() if value is not None},
+        "barcode": _valid_barcode(found.get("barcode")), "warnings": warnings,
     }
