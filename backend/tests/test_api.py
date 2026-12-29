@@ -575,6 +575,44 @@ def test_nutrition_provider_results_are_cached(client, monkeypatch):
         assert conn.scalar(text("select count(*) from nutrition_food")) == 1
 
 
+def test_food_search_shows_eaten_foods_first(client, monkeypatch):
+    calls = []
+
+    def provider(query):
+        calls.append(query)
+        return [{"provider": "open_food_facts", "sourceId": f"{query}-{n}", "name": name, "brand": None, "basis": "per_100g",
+                 "servingG": None, "nutrients": {"caloriesKcal": 60, "micronutrients": {}}, "data": {}}
+                for n, name in enumerate(names)]
+
+    monkeypatch.delenv("USDA_FDC_API_KEY", raising=False)
+    monkeypatch.delenv("USDA_API_KEY", raising=False)
+    monkeypatch.setattr(nutrition, "_answered", set())
+    monkeypatch.setattr(nutrition, "search_open_food_facts", provider)
+
+    def search(query):
+        return [food["name"] for food in client.get("nutrition/search", params={"q": query}).json()]
+
+    names = ["Classic Curd"]
+    assert search("classic curd") == names
+    eaten = {"date": day, "name": "Lunch", "mealType": "lunch", "ingredients": [{
+        "name": "Classic Curd", "quantity": 150, "preparation": "as entered", "source": "open_food_facts", "sourceId": "classic curd-0",
+        "nutrientsPer100g": {"caloriesKcal": 60}}]}
+    assert client.post("nutrition", json=eaten).status_code == 200
+    # A meal typed in as plain calories has no foods.
+    assert client.post("nutrition", json={"date": day, "name": "Snack", "mealType": "snack", "calories": 100}).status_code == 200
+
+    # Typing "curd" saves more foods than are shown.
+    names = [f"Curd {n}" for n in range(8)]
+    search("cur")
+    found = search("curd")
+    assert found[0] == "Classic Curd" and len(found) == len(set(found)) + 8  # the same names from two searches
+    assert search("curd classic")[0] == "Classic Curd"
+
+    # Saved results answer the next search, without asking again.
+    calls.clear()
+    assert search("Curd")[0] == "Classic Curd" and not calls
+
+
 def test_meal_macros_are_calculated_from_per_100g_ingredients(client):
     response = client.post("nutrition", json={
         "date": day,
