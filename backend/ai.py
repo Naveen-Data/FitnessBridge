@@ -61,9 +61,9 @@ def _count(reply):
             conn.execute(db.logs.insert().values(kind="ai_usage", date=datetime.now(UTC).date(), data={"tokens": tokens}))
 
 
-def _post(body, timeout, record):
+def _post(body, timeout, record, on_text=None):
     with record.step("generation", "Model", body, model=os.getenv("COACH_MODEL") or MODEL) as result:
-        reply = _request(body, timeout)
+        reply = _request(body, timeout, on_text)
         used = reply.get("usage") or {}
         result["output"] = reply["output"]
         result["usage"] = {
@@ -73,26 +73,44 @@ def _post(body, timeout, record):
         return reply
 
 
-def _request(body, timeout):
+def _streamed(url, options, on_text):
+    """The same request with the words handed to `on_text` as they are written. Returns the finished reply."""
+    options["json"]["stream"] = True
+    with httpx.stream("POST", url, **options) as response:
+        response.raise_for_status()
+        for line in response.iter_lines():
+            if not line.startswith("data: {"):
+                continue
+            event = json.loads(line[6:])
+            if event.get("type") == "response.output_text.delta":
+                on_text(event["delta"])
+            elif event.get("type") in ("response.completed", "response.incomplete", "response.failed"):
+                return response.status_code, event["response"]
+    raise ValueError("the stream ended early")
+
+
+def _request(body, timeout, on_text=None):
     url = os.getenv("COACH_URL") or URL
     if not enabled() or not url.startswith("https://"):
         raise AIError("AI is not set up on the server.")
     try:
         with server_log.outside("OpenAI", os.getenv("COACH_MODEL") or MODEL) as facts:
-            response = httpx.post(
-                url,
-                timeout=timeout,
-                headers={"Authorization": "Bearer " + os.environ["COACH_KEY"]},
-                json={
+            options = {
+                "timeout": timeout,
+                "headers": {"Authorization": "Bearer " + os.environ["COACH_KEY"]},
+                "json": {
                     "model": os.getenv("COACH_MODEL") or MODEL,
                     "reasoning": {"effort": "low"},
                     "max_output_tokens": 6000,
                     **body,
                 },
-            )
-            response.raise_for_status()
-            facts["status"] = response.status_code
-            reply = response.json()
+            }
+            if on_text:
+                facts["status"], reply = _streamed(url, options, on_text)
+            else:
+                response = httpx.post(url, **options)
+                response.raise_for_status()
+                facts["status"], reply = response.status_code, response.json()
             facts["tokens"] = (reply.get("usage") or {}).get("total_tokens")
             facts["answer"] = reply.get("status")
             if not isinstance(reply.get("output"), list):
@@ -121,14 +139,14 @@ def _text(reply):
     return text
 
 
-def ask(instructions, messages, tools=None, name="Coach question"):
+def ask(instructions, messages, tools=None, name="Coach question", on_text=None):
     """Answer the last message, letting the model call `tools`: name -> (schema, function)."""
     with ai_log.question(name, messages[-1]["content"]) as (record, result):
-        result["output"] = _answer(instructions, messages, tools, record)
+        result["output"] = _answer(instructions, messages, tools, record, on_text)
         return result["output"]
 
 
-def _answer(instructions, messages, tools, record):
+def _answer(instructions, messages, tools, record, on_text=None):
     _check_limit()
     items = list(messages)
     declared = [schema for schema, _ in (tools or {}).values()]
@@ -138,7 +156,7 @@ def _answer(instructions, messages, tools, record):
         if declared:
             last = turn == MAX_ROUNDS - 1 or deadline - time.monotonic() < 15
             body |= {"tools": declared, "tool_choice": "none" if last else "auto"}
-        reply = _post(body, max(5, deadline - time.monotonic()), record)
+        reply = _post(body, max(5, deadline - time.monotonic()), record, on_text)
         calls = [item for item in reply["output"] if item.get("type") == "function_call"]
         if not calls:
             return _text(reply)
