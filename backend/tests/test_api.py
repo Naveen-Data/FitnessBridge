@@ -1635,3 +1635,38 @@ def test_sleep_review_compares_weeks_and_reaches_the_coach(client, monkeypatch):
     sent = fake_ai(monkeypatch, called("get_sleep_review", night_date="2026-04-19"), said("Go to bed earlier."))
     assert client.post("chat", json={"message": "Analyse my sleep", "timeZone": "America/New_York"}).json()["text"] == "Go to bed earlier."
     assert json.loads(sent[-1]["input"][-1]["output"]) == found
+
+
+def test_food_search_puts_own_foods_before_the_databases(client, monkeypatch):
+    monkeypatch.setattr(nutrition, "_answered", {"orange", "egg"})
+    per100 = {"caloriesKcal": 47.33, "micronutrients": {}}
+    with db.engine.begin() as conn:
+        conn.execute(db.nutrition_content.insert(), [{"Dish Name": "Orange"}, {"Dish Name": "Egg"}])
+        for name in ("Orange", "Egg"):
+            nutrition._cache(conn, {"provider": "usda", "sourceId": name, "name": name, "nutrients": per100})
+
+    def eat(name, source, source_id, nutrients=per100):
+        meal = {"date": day, "name": name, "mealType": "snack", "ingredients": [{
+            "name": name, "quantity": 100, "preparation": "raw", "source": source, "sourceId": source_id, "servingG": 131, "nutrientsPer100g": nutrients}]}
+        assert client.post("nutrition", json=meal).status_code == 200
+
+    def search(query):
+        return [(food["provider"], food["name"]) for food in client.get("nutrition/search", params={"q": query}).json()]
+
+    # Added but never eaten.
+    for name in ("Orange juice from home", "Egg Omelette ( 1 Egg )"):
+        assert client.post("nutrition/foods", json={"name": name, "nutrientsPer100g": per100}).status_code == 200
+    assert search("orange") == [("custom", "Orange juice from home"), ("indb", "Orange"), ("usda", "Orange")]
+
+    # Logged under its name, as the app does with a food just added, and saved nowhere else.
+    eat("Orange", "custom", "orange")
+    eat("Orange", "usda", "Orange")
+    eat("Orange", "usda", "Orange")
+    assert search("orange") == [("usda", "Orange"), ("custom", "Orange"), ("custom", "Orange juice from home"), ("indb", "Orange")]
+    found = client.get("nutrition/search", params={"q": "orange"}).json()[1]
+    assert found["nutrients"]["caloriesKcal"] == 47.33 and found["servingG"] == 131
+
+    # The same food under its name and under our id is one food, and one without values is no use.
+    eat("Egg Omelette ( 1 Egg )", "custom", "egg omelette ( 1 egg )")
+    eat("Egg mystery", "custom", None, None)
+    assert search("egg") == [("custom", "Egg Omelette ( 1 Egg )"), ("indb", "Egg"), ("usda", "Egg")]

@@ -219,17 +219,31 @@ def _serialize(row):
     }
 
 
-def _logged(conn):
-    """Foods eaten before, as (provider, source id), with how often."""
+def _own_key(food):
+    """Foods of the user's own go by name: the app logs one it has just added under its name, not our id."""
+    return (food["provider"], food["name"].casefold() if food["provider"] == "custom" else food["sourceId"])
+
+
+def _logged(conn, query):
+    """Matching foods eaten before, by _own_key: how often, and the food as last logged."""
     # ponytail: reads every logged meal; keep a counter on nutrition_food if years of meals make it slow.
     foods = db.logs.c.data["ingredients"]
     item = func.jsonb_array_elements(case((func.jsonb_typeof(foods) == "array", foods), else_=func.jsonb_build_array())).table_valued("value").render_derived()
-    provider, source_id = item.c.value.op("->>")("source"), item.c.value.op("->>")("sourceId")
-    rows = conn.execute(
-        select(provider, source_id, func.count()).select_from(db.logs.join(item, true()))
-        .where(db.logs.c.kind == "nutrition", source_id.is_not(None)).group_by(provider, source_id)
+    rows = conn.scalars(
+        select(item.c.value).select_from(db.logs.join(item, true()))
+        .where(db.logs.c.kind == "nutrition", _has_words(item.c.value.op("->>")("name"), query))
+        .order_by(db.logs.c.date, db.logs.c.id)
     )
-    return {(row[0], row[1]): row[2] for row in rows}
+    found = {}
+    for eaten in rows:
+        source_id = eaten.get("sourceId") or eaten["name"].casefold()
+        food = {
+            "id": f"logged:{source_id}", "provider": eaten.get("source") or "custom", "sourceId": source_id, "name": eaten["name"],
+            "brand": None, "basis": "per_100g", "servingG": eaten.get("servingG"), "nutrients": eaten.get("nutrientsPer100g"),
+        }
+        times = found.get(_own_key(food), (0,))[0]
+        found[_own_key(food)] = (times + 1, food)
+    return found
 
 
 def _has_words(column, query):
@@ -239,7 +253,7 @@ def _has_words(column, query):
 
 def _search_local(conn, query, logged):
     name = db.nutrition_content.c["Dish Name"]
-    eaten = [source_id for provider, source_id in logged if provider == "indb"]
+    eaten = [food["sourceId"] for _, food in logged.values() if food["provider"] == "indb"]
     rows = conn.execute(
         select(db.nutrition_content).where(_has_words(name, query))
         .order_by(name.in_(eaten).desc(), func.length(name)).limit(10)
@@ -281,7 +295,7 @@ def _search_cached(conn, query, logged):
     # so newest first would push out the food that was eaten.
     rows = conn.execute(
         select(table).where(_has_words(table.c.name, query))
-        .order_by(tuple_(table.c.provider, table.c.source_id).in_(list(logged)).desc(), (table.c.provider == "custom").desc(),
+        .order_by(tuple_(table.c.provider, table.c.source_id).in_([(food["provider"], food["sourceId"]) for _, food in logged.values()]).desc(), (table.c.provider == "custom").desc(),
                   func.length(table.c.name), table.c.id.desc())
         .limit(SAVED)
     )
@@ -327,10 +341,16 @@ def search(query):
     if len(query) < 2 or len(query) > 100:
         return []
     with db.engine.connect() as conn:
-        logged = _logged(conn)
+        logged = _logged(conn, query)
         local = _search_local(conn, query, logged)
         cached = _search_cached(conn, query, logged)
-    known = sorted([*local, *cached], key=lambda food: -logged.get((food["provider"], food["sourceId"]), 0))
+    listed = {_own_key(food) for food in (*local, *cached)}
+    # Eaten but saved nowhere else: the meal itself still has the values.
+    only_logged = [food for key, (_, food) in logged.items() if key not in listed and food["nutrients"]]
+    known = sorted(
+        [*only_logged, *local, *cached],
+        key=lambda food: (-logged.get(_own_key(food), (0,))[0], food["provider"] != "custom"),
+    )
     # One word such as "egg" is in many dish names without being any of them: ask the databases too.
     if (local and " " in query) or len(cached) == SAVED or query.casefold() in _answered:
         return known
