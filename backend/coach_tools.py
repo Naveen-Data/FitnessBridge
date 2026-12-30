@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 import db
+import sleep_review
 import targets
 import workout_review
 from analytics import history
@@ -108,6 +109,15 @@ def get_workout_review(workout_date: str, time_zone: str = "UTC") -> list[dict]:
     return [{"workout": row.data.get("name"), **found} for row, found in reviews if found]
 
 
+def get_sleep_review(night_date: str, time_zone: str = "UTC") -> dict:
+    """How the user slept up to one night, named by the day they woke up: sleep stages, when they fell asleep and woke,
+    the last 7 nights against the 7 before, the last 30, HRV and resting heart rate, and what stands out."""
+    last = date.fromisoformat(night_date)
+    with db.engine.begin() as conn:
+        db.lock(conn)
+        return sleep_review.review(conn, last, ZoneInfo(time_zone))
+
+
 def get_exercise_history(exercise: str, start_date: str, end_date: str) -> dict:
     """Every set of one exercise by day, written reps x kg, with the estimated one-rep max.
 
@@ -149,7 +159,7 @@ def get_profile() -> dict:
         return _known(targets.apply(conn, _goals(conn)))
 
 
-FUNCTIONS = (get_days, get_workouts, get_workout_review, get_exercise_history, get_food_log, get_profile)
+FUNCTIONS = (get_days, get_sleep_review, get_workouts, get_workout_review, get_exercise_history, get_food_log, get_profile)
 
 
 def for_coach(time_zone):
@@ -160,6 +170,7 @@ def for_coach(time_zone):
     }
     fields = {
         "get_days": dates, "get_workouts": dates, "get_food_log": dates, "get_profile": {},
+        "get_sleep_review": {"night_date": {"type": "string", "description": "YYYY-MM-DD, the day of waking up; today for last night"}},
         "get_workout_review": {"workout_date": {"type": "string", "description": "YYYY-MM-DD; get_workouts lists the days"}},
         "get_exercise_history": {
             "exercise": {"type": "string", "description": "Part of the name, such as 'bench'. Empty lists all names."},
@@ -173,7 +184,10 @@ def for_coach(time_zone):
     def reviewed(workout_date):
         return get_workout_review(workout_date, time_zone)
 
-    in_zone = {"get_days": days, "get_workout_review": reviewed}
+    def slept(night_date):
+        return get_sleep_review(night_date, time_zone)
+
+    in_zone = {"get_days": days, "get_sleep_review": slept, "get_workout_review": reviewed}
 
     return {
         function.__name__: ({

@@ -174,6 +174,7 @@ If Langfuse is set up, it receives the same questions, looked-up figures and ans
 
 - **Sources:** Zepp comes first. Apple Health fills in when Zepp fails, and always provides weight.
 - **Sleep:** a night runs from 6 PM to 6 PM and belongs to the day you wake up. Awake time does not count.
+- **Sleep review:** for the coach, the server compares the last 7 nights with the 7 before and with the last 30: time asleep, stages, bedtime, waking time, HRV and resting heart rate. A nap does not count as bedtime. Fewer than 4 recorded nights are not compared.
 - **Workouts:** records of one session from the app, Zepp and Apple Health are combined when their times overlap. Sessions whose times do not overlap cannot be merged by hand.
 - **Daily calories:** resting energy × 1.2, plus what the day's workouts burned, adjusted for the goal: −500 kcal to lose weight, +250 to build muscle, +400 to gain weight. Strength sessions count for at most 5 kcal per kg an hour, because bands read lifting high. Resting energy uses the Mifflin-St Jeor formula once height, age and sex are known, and 24 kcal per kg until then.
 - **Workout review:** the server works out everything in it, and the AI only explains it. It compares each exercise with last time, points out falling reps and big weight jumps, and counts the week's sets per muscle. HRV, resting heart rate and sleep are held against your own last 14 days. For next time it adds reps first, up to 12 (15 for small moves), then weight.

@@ -6,6 +6,7 @@ import logging.handlers
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -14,6 +15,7 @@ from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.exc import OperationalError
 
 import backup
+import coach_tools
 import db
 import log_sender
 import main
@@ -1595,3 +1597,41 @@ def test_chats_are_saved_listed_and_deleted(client, monkeypatch):
     assert client.delete("chats/" + first).status_code == client.get("chats/" + first).status_code == 404
     assert [chat["id"] for chat in client.get("chats").json()] == [second]
     assert client.get("chats/not-an-id").status_code == 422
+
+
+def slept(client, date_, bed, minutes, hrv=80, nap=False):
+    """One night of deep, light, a minute awake and REM, by the clock in New York."""
+    zone = ZoneInfo("America/New_York")
+    at = datetime.combine(date.fromisoformat(date_), datetime.min.time(), zone) + timedelta(minutes=bed)
+    rows, start = [], at
+    for stage, length in (("deep", 60), ("core", minutes - 160), ("awake", 1), ("rem", 100), *([("awake", 300), ("core", 30)] if nap else [])):
+        rows.append({**sample(metric="sleep", unit="min", value=length, stage=stage), "start": start.isoformat(), "end": (start + timedelta(minutes=length)).isoformat()})
+        start += timedelta(minutes=length)
+    assert sync(client, "sleep", rows).status_code == 200
+    beat = {**sample(metric="hrv", unit="ms", value=hrv), "start": start.isoformat(), "end": start.isoformat()}
+    assert sync(client, "hrv", [beat]).status_code == 200
+
+
+def test_sleep_review_compares_weeks_and_reaches_the_coach(client, monkeypatch):
+    look = coach_tools.for_coach("America/New_York")["get_sleep_review"][1]
+    slept(client, "2026-04-20", 0, 480)
+    assert look("2026-04-20")["what stands out"] == ["Only 1 of the last 7 nights has a record, too few to compare."]
+    for at in range(7, 14):
+        slept(client, f"2026-04-{at:02d}", -30, 480)  # asleep at 23:30, across midnight
+    for at in range(14, 20):
+        slept(client, f"2026-04-{at}", 60 if at % 2 else 180, 400, hrv=60, nap=at == 19)
+    found = look("2026-04-19")
+    assert found["night"] == {
+        "woke up on": "2026-04-19", "asleep": "7h 10m", "deep": "1h 0m", "REM": "1h 40m", "light": "4h 30m", "awake": "5h 1m",
+        "fell asleep": "01:00", "woke up": "07:41", "HRV": "60 ms",
+    }
+    week, before = found["last 7 nights, averages"], found["the 7 nights before, averages"]
+    assert week["nights recorded"] == "7 of 7" and before["nights recorded"] == "6 of 7"
+    assert before["asleep"] == "8h 0m" and before["fell asleep"] == "23:30" and before["bedtime usually varies by"] == "0h 0m"
+    assert "Bedtime was irregular, from 23:30 to 03:00." in found["what stands out"]
+    assert "HRV was 17 ms lower." in found["what stands out"]
+    assert look("2026-05-20")["night"]["note"] == "No sleep was recorded."
+
+    sent = fake_ai(monkeypatch, called("get_sleep_review", night_date="2026-04-19"), said("Go to bed earlier."))
+    assert client.post("chat", json={"message": "Analyse my sleep", "timeZone": "America/New_York"}).json()["text"] == "Go to bed earlier."
+    assert json.loads(sent[-1]["input"][-1]["output"]) == found
