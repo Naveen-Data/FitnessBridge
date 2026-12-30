@@ -195,7 +195,6 @@ def import_chart_range(start: date, end: date):
             _replace_daily_log(conn, "zepp_training_load", day, {**(previous.data if previous else {}), **record})
         db.upsert_samples(conn, list(recovery_rows.values()))
         workouts = _import_workouts(conn, sports, start, end)
-        conn.execute(db.summaries.delete())
     return {
         "stressDays": sum(bool(items) for items in stress_by_day.values()),
         "trainingLoadDays": len(load_by_day),
@@ -421,5 +420,4 @@ def import_recovery(day: date, timezone: str = "UTC"):
                 )
             )
             db.upsert_samples(conn, sleep_rows)
-        conn.execute(db.summaries.delete())
     return {"heartRateSamples": len(heart_rows), "sleepStages": len(sleep_rows)}

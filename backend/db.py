@@ -1,4 +1,5 @@
 import os
+from datetime import UTC, timedelta
 from pathlib import Path
 
 import sqlalchemy as sa
@@ -102,6 +103,20 @@ def _reading(row):
     return tuple(row.get(key) for key in reading_fields)
 
 
+def forget(conn, spans):
+    """Drop the cached days that readings over these (start, end) times can count towards."""
+    days = set()
+    for start, end in spans:
+        # A day either side of the UTC date covers every time zone; sleep from 18:00 counts to the next day.
+        day = start.astimezone(UTC).date() - timedelta(days=1)
+        last = end.astimezone(UTC).date() + timedelta(days=2)
+        while day <= last:
+            days.add(day)
+            day += timedelta(days=1)
+    if days:
+        conn.execute(summaries.delete().where(summaries.c.date.in_(days)))
+
+
 def upsert_samples(conn, rows, deleted=()):
     # The caller holds the sync lock. One reading can have multiple HealthKit IDs.
     incoming = {(row["metric"], row["uuid"]): row for row in rows}
@@ -109,6 +124,7 @@ def upsert_samples(conn, rows, deleted=()):
     affected = incoming.keys() | deleted
     deleted_in_batch = deleted & incoming.keys()
     removed = len(deleted_in_batch)
+    changed = []
     for key in deleted:
         incoming.pop(key, None)
 
@@ -118,7 +134,7 @@ def upsert_samples(conn, rows, deleted=()):
             samples.c.metric == metric,
             sa.or_(samples.c.uuid.in_(ids), samples.c.aliases.overlap(ids)),
         )).mappings()
-        replace = []
+        replace, replaced = [], []
         for row in existing:
             remaining = []
             for uid in [row["uuid"], *row["aliases"]]:
@@ -132,12 +148,17 @@ def upsert_samples(conn, rows, deleted=()):
             if len(remaining) == 1 + len(row["aliases"]):
                 continue
             replace.append(row["uuid"])
+            replaced.append(row)
             for uid in remaining:
                 incoming[metric, uid] = dict(row, uuid=uid)
         if replace:
+            changed += [(row["start"], row["end"]) for row in replaced]
             conn.execute(samples.delete().where(
                 samples.c.metric == metric, samples.c.uuid.in_(replace)
             ))
+
+    changed += [(row["start"], row["end"]) for row in incoming.values()]
+    forget(conn, changed)
 
     grouped = {}
     for row in incoming.values():
@@ -161,8 +182,6 @@ def ingest_batch(conn, batch):
     removed = upsert_samples(
         conn, rows.values(), ((batch.metric, uid) for uid in batch.deletedIds)
     )
-    if rows or removed:
-        conn.execute(summaries.delete())
     return {"upserted": len(rows), "deleted": removed}
 
 

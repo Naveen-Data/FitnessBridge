@@ -148,6 +148,7 @@ def save_workout(conn, item):
         for other, more in overlapping[1:]:
             records = [*records, *more]
             conn.execute(db.logs.delete().where(db.logs.c.id == other.id))
+            conn.execute(db.summaries.delete().where(db.summaries.c.date == other.date))
         candidates = [(row, records)]
     # Without times to compare, it joins the longest.
     elif len(candidates) > 1 and item.source == "fitnessbridge":

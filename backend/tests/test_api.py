@@ -459,6 +459,22 @@ def test_sync_retry_overlap_and_invalidation(client):
         assert daily(client)["steps"] == 80
 
 
+def test_only_days_touched_by_new_readings_are_recomputed(client):
+    def cached():
+        with db.engine.connect() as conn:
+            return {str(row.date) for row in conn.execute(db.summaries.select())}
+
+    rows = [sample(metric="steps", unit="count", value=5)]
+    sync(client, "steps", rows)
+    client.get("trends", params={"days": 30, "date": "2026-03-20", "timeZone": "America/New_York"})
+    before = cached()
+    assert day in before and "2026-03-20" in before
+    sync(client, "steps", rows)  # nothing new
+    assert cached() == before
+    sync(client, "steps", [sample("Phone", metric="steps", unit="count", value=9)])
+    assert cached() == before - {"2026-03-07", day, "2026-03-09", "2026-03-10"}
+
+
 def test_sleep_dst(client):
     rows = [
         sample(metric="sleep", unit="min", stage=stage)
