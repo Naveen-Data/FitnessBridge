@@ -38,6 +38,7 @@ import capture
 import db
 import mcp_server
 import nutrition as nutrition_service
+import plans
 import schemas as s
 import server_log
 import targets as intake
@@ -380,6 +381,8 @@ def review_workout(workout_id: int, timeZone: s.Zone = "UTC", explain: bool = Fa
         found = workout_review.for_workout(conn, row, ZoneInfo(timeZone))
     if found is None:
         raise HTTPException(422, "Only workouts with exercises can be reviewed")
+    if lines := plans.review_lines(row.id, row.date):
+        found["sections"].insert(0, {"title": "Suggested and done", "lines": lines})
     if explain and ai.enabled():
         try:
             found["advice"] = workout_review.explain(workout_review.as_text(found))
@@ -532,6 +535,31 @@ def chat_stream(item: s.Chat):
         (f"data: {json.dumps(event)}\n\n" for event in iter(events.get, None)),
         media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
+
+
+@api.get("/plans/latest")
+def plan_latest(timeZone: s.Zone = "UTC"):
+    return plans.latest(timeZone)
+
+
+@api.get("/plans/approved")
+def plan_approved():
+    return plans.approved()
+
+
+@api.post("/plans")
+def plan_start(item: s.PlanRequest):
+    if not ai.enabled():
+        raise HTTPException(409, "AI is not set up on the server.")
+    return plans.start(item.request, item.training, item.timeZone)
+
+
+@api.post("/plans/{plan_id}/decision")
+def plan_decision(plan_id: int, item: s.PlanDecision):
+    found = plans.decide(plan_id, item.approve, item.change)
+    if not found:
+        raise HTTPException(409, "That plan is no longer waiting. Refresh and try again.")
+    return found
 
 
 @api.get("/chats")

@@ -46,6 +46,7 @@ def summary(conn):
         "spoken": ai.enabled(),  # and turns a spoken sentence into foods
         "capture": ai.enabled(),  # and reads a meal or a workout from speech or photos
         "chats": True,  # and saves conversations with the coach
+        "plans": True,  # and drafts a training week that waits for approval
         "review": True,  # and reviews a finished strength workout
         "login": True,  # and takes a new Zepp token from the app
         "ok": not failed,

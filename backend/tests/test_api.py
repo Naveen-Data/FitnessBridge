@@ -1,10 +1,11 @@
 import asyncio
 import importlib.util
 import json
+from time import sleep
 from contextlib import contextmanager
 import logging
 import logging.handlers
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -19,6 +20,7 @@ import backup
 import coach_tools
 import db
 import log_sender
+import plans
 import main
 import mcp_server
 import nutrition
@@ -1623,6 +1625,103 @@ def test_chat_streams_the_words_then_the_saved_reply(client, monkeypatch):
     got = [json.loads(line[6:]) for line in sent.text.splitlines() if line]
     assert got[:2] == [{"delta": "Slept "}, {"delta": "well."}] and got[2]["reply"]["text"] == "Slept well."
     assert client.get("chats/" + chat_id).json() == [{"title": "Hi", "reply": got[2]["reply"]}]
+
+
+def test_plan_job_runs_three_coaches_and_redrafts_on_request(client, monkeypatch):
+    def advice(note):
+        return said(json.dumps({"note": note, "actions": []}))
+
+    def week(summary):
+        return said(json.dumps({"summary": summary, "days": []}))
+
+    def settled():
+        for _ in range(200):
+            found = client.get("plans/latest").json()
+            if found["status"] != "drafting":
+                return found
+            sleep(0.05)
+        raise AssertionError("the plan job never finished")
+
+    assert client.get("plans/latest").json() is None
+    assert client.post("plans", json={}).status_code == 409  # AI is off
+    sent = fake_ai(monkeypatch, advice("Rested."), week("First."), advice("Eat."), advice("Tired."), week("Easier."), advice("Eat more."))
+    assert client.post("plans", json={"training": {"strength": 8}}).status_code == 422
+    plan_id = client.post("plans", json={"request": "Build muscle", "training": {"strength": 3, "running": None}}).json()["id"]
+    first = {"summary": "First.", "days": [], "recovery": {"note": "Rested.", "actions": []}, "nutrition": {"note": "Eat.", "actions": []}}
+    assert settled() == {"id": plan_id, "status": "waiting", "plan": first, "progress": None, "error": None}
+    assert json.loads(sent[1]["input"][0]["content"])["training"] == {"strength": 3, "running": None}
+    assert "Rested." in sent[1]["input"][0]["content"] and "First." in sent[2]["input"][0]["content"]  # each hands on to the next
+    client.post(f"plans/{plan_id}/decision", json={"approve": False, "change": "Make it easier"})
+    assert settled()["plan"]["summary"] == "Easier."
+    assert "Make it easier" in sent[4]["input"][0]["content"] and '"running":null' in sent[4]["input"][0]["content"] and "First." in sent[4]["input"][0]["content"]
+    client.post(f"plans/{plan_id}/decision", json={"approve": True})
+    assert settled()["status"] == "saved" and len(sent) == 6
+    assert client.post(f"plans/{plan_id}/decision", json={"approve": True}).status_code == 409
+
+
+def test_checkin_compares_the_approved_plan_with_what_was_logged(client, monkeypatch):
+    def reply(**answer):
+        return said(json.dumps(answer))
+
+    def settled():
+        for _ in range(200):
+            found = client.get("plans/latest").json()
+            if found["status"] != "drafting":
+                return found
+            sleep(0.05)
+        raise AssertionError("the plan job never finished")
+
+    today = datetime.now(UTC).date()
+    yesterday = (today - timedelta(days=1)).isoformat()
+    moves = [
+        {"type": "strength", "name": "Bench press", "sets": 2, "reps": "6-8", "weightKg": 60, "restSeconds": 120},
+        {"type": "running", "name": "Easy run", "sets": 1, "reps": "20 minutes", "weightKg": None, "restSeconds": 60},
+        {"type": "custom", "name": "Easy walk", "sets": 1, "reps": "10 minutes", "weightKg": None, "restSeconds": 60},
+    ]
+    days = [{"day": "Day " + day, "focus": "Push", "exercises": moves} for day in (yesterday, (today + timedelta(days=1)).isoformat())]
+    advice, week = reply(note="Fine.", actions=[]), reply(summary="Week.", days=days)
+    sent = fake_ai(monkeypatch, advice, week, advice, reply(note="Benched.", actions=[]), advice, week, advice)
+    plan_id = client.post("plans", json={}).json()["id"]
+    assert "checkin" not in settled()["plan"]  # nothing approved yet
+    assert client.get("plans/approved").json() is None
+    client.post(f"plans/{plan_id}/decision", json={"approve": True})
+    settled()
+    assert client.get("plans/latest").json()["progress"]["days"][0]["status"] == "none"
+    bench(client, yesterday, 60)
+    progress = client.get("plans/latest").json()["progress"]
+    day = progress["days"][0]
+    assert day["status"] == "partly" and [(move["suggested"], move["done"]) for move in day["moves"]] == [("2 × 6-8 · 60 kg", "6 × 60 kg"), ("20 minutes", None), ("10 minutes", None)]
+    assert progress["week"] == [{"type": "strength", "suggested": 2, "done": 1}, {"type": "running", "suggested": 2, "done": 0}]
+    assert progress["sets"] == {"suggested": 4, "done": 1}  # the warm-up is not a working set
+    workout = client.get("workouts").json()[0]["id"]
+    assert client.get(f"workouts/{workout}/review").json()["sections"][0] == {
+        "title": "Suggested and done",
+        "lines": ["Bench press: suggested 2 × 6-8 · 60 kg, did 6 × 60 kg.", "Easy run: suggested 20 minutes, not done.", "Easy walk: suggested 10 minutes, not done."],
+    }
+    client.post("plans", json={})
+    draft = settled()
+    assert draft["plan"]["checkin"]["note"] == "Benched." and draft["progress"] == progress  # the draft shows how last week went
+    assert "checkin" not in client.get("plans/approved").json()  # the new draft is not the week to train by yet
+    asked = json.loads(sent[3]["input"][0]["content"])["data"]["done"]
+    assert asked == progress
+    assert "Benched." in sent[5]["input"][0]["content"]  # the training coach hears it
+
+
+def test_a_planned_day_is_judged_by_its_training():
+    def move(kind, name, sets=1):
+        return {"type": kind, "name": name, "sets": sets, "reps": "8", "weightKg": None, "restSeconds": 60}
+
+    def status(moves, *sessions):
+        return plans._compare_day({"day": "x", "focus": "x", "exercises": moves}, list(sessions))["status"]
+
+    squats = {"activityType": "strength", "exercises": [{"name": "Squat", "sets": [{"reps": 8, "weight": 60}] * 2}]}
+    watch, run = {"activityType": "strength", "duration": 60}, {"activityType": "running", "duration": 20}
+    legs = [move("strength", "squat", 2), move("custom", "Easy walk")]
+    assert status(legs, squats) == "done"  # the walk is a bonus
+    assert status([move("strength", "Squat", 3)], squats) == "partly"
+    assert status(legs, watch) == "done"  # a watch cannot tell the sets
+    assert status(legs, run) == "other" and status(legs) == "none"
+    assert status([], run) == "extra" and status([]) == "rest"
 
 
 def test_chats_are_saved_listed_and_deleted(client, monkeypatch):

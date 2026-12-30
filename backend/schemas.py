@@ -206,15 +206,16 @@ class Exercise(Model):
     sets: list[Lift] = Field(min_length=1, max_length=100)
 
 
+ActivityType = Literal["strength", "running", "hyrox", "boxing", "swimming", "cycling", "mma", "custom"]
+
+
 class Workout(LogEntry):
     startedAt: AwareDatetime | None = None
     date: Date
     name: Name
     source: Literal["fitnessbridge", "zepp", "apple_health"] = "fitnessbridge"
     sourceId: Annotated[str, Field(min_length=1, max_length=160)] | None = None
-    activityType: Literal[
-        "strength", "running", "hyrox", "boxing", "swimming", "cycling", "mma", "custom"
-    ] = "strength"
+    activityType: ActivityType = "strength"
     exercises: list[Exercise] = Field(default_factory=list, max_length=100)
     duration: Annotated[float, Field(ge=0, le=100000)] | None = None
     split: str | None = Field(None, max_length=80)
@@ -272,6 +273,18 @@ class Report(Model):
 class Turn(Model):
     question: str = Field(min_length=1, max_length=1000)
     answer: str = Field(min_length=1, max_length=8000)
+
+
+class PlanRequest(Model):
+    timeZone: Zone = "UTC"
+    request: str = Field(default="", max_length=500)
+    # Sessions wanted this week, by type; null lets the coach decide how many. Empty leaves the types to the coach too.
+    training: dict[ActivityType, Annotated[int, Field(ge=1, le=7)] | None] = Field(default_factory=dict)
+
+
+class PlanDecision(Model):
+    approve: bool
+    change: str = Field(default="", max_length=500)
 
 
 class Chat(Model):
