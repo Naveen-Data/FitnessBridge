@@ -224,8 +224,26 @@ def _own_key(food):
     return (food["provider"], food["name"].casefold() if food["provider"] == "custom" else food["sourceId"])
 
 
+def _as_food(meal):
+    """A meal of several foods as one food, so that its name finds it. One serving is the whole meal."""
+    grams = sum(item["quantity"] for item in meal["ingredients"])
+
+    def per100(value):
+        return None if value is None else round(value * 100 / grams, 2)
+
+    return {
+        "name": meal["name"], "servingG": grams,
+        "nutrientsPer100g": _profile(
+            **{field: per100(meal.get(key)) for field, key in (
+                ("caloriesKcal", "calories"), ("proteinG", "protein"), ("carbsG", "carbs"), ("fatG", "fat"), ("fiberG", "fiber"),
+            )},
+            **{key: per100(value) for key, value in (meal.get("micronutrients") or {}).items()},
+        ),
+    }
+
+
 def _logged(conn, query):
-    """Matching foods eaten before, by _own_key: how often, and the food as last logged."""
+    """Matching foods and meals eaten before, by _own_key: how often, and the food as last logged."""
     # ponytail: reads every logged meal; keep a counter on nutrition_food if years of meals make it slow.
     foods = db.logs.c.data["ingredients"]
     item = func.jsonb_array_elements(case((func.jsonb_typeof(foods) == "array", foods), else_=func.jsonb_build_array())).table_valued("value").render_derived()
@@ -234,8 +252,14 @@ def _logged(conn, query):
         .where(db.logs.c.kind == "nutrition", _has_words(item.c.value.op("->>")("name"), query))
         .order_by(db.logs.c.date, db.logs.c.id)
     )
+    meals = conn.scalars(
+        select(db.logs.c.data)
+        .where(db.logs.c.kind == "nutrition", _has_words(db.logs.c.data["name"].astext, query),
+               case((func.jsonb_typeof(foods) == "array", func.jsonb_array_length(foods)), else_=0) > 1)
+        .order_by(db.logs.c.date, db.logs.c.id)
+    )
     found = {}
-    for eaten in rows:
+    for eaten in [*map(_as_food, meals), *rows]:
         source_id = eaten.get("sourceId") or eaten["name"].casefold()
         food = {
             "id": f"logged:{source_id}", "provider": eaten.get("source") or "custom", "sourceId": source_id, "name": eaten["name"],
