@@ -1670,3 +1670,32 @@ def test_food_search_puts_own_foods_before_the_databases(client, monkeypatch):
     eat("Egg Omelette ( 1 Egg )", "custom", "egg omelette ( 1 egg )")
     eat("Egg mystery", "custom", None, None)
     assert search("egg") == [("custom", "Egg Omelette ( 1 Egg )"), ("indb", "Egg"), ("usda", "Egg")]
+
+
+def test_food_search_finds_a_logged_meal_by_name(client, monkeypatch):
+    monkeypatch.setattr(nutrition, "_answered", {"shake", "banana", "protein shake"})
+
+    def part(name, grams, kcal, **micros):
+        return {"name": name, "quantity": grams, "preparation": "raw", "source": "usda", "sourceId": name,
+                "nutrientsPer100g": {"caloriesKcal": kcal, "proteinG": 10, "micronutrients": micros}}
+
+    name = "Protein Shake (1 banana, 50g strawberry)"
+    meal = {"date": day, "name": name, "mealType": "breakfast", "ingredients": [part("Banana", 100, 90, sodiumMg=1), part("Milk", 300, 60, sodiumMg=50)]}
+    assert client.post("nutrition", json=meal).status_code == 200
+    assert client.post("nutrition", json={"date": day, "name": "Shake outside", "mealType": "snack", "calories": 300}).status_code == 200
+
+    def search(query):
+        return client.get("nutrition/search", params={"q": query}).json()
+
+    [shake] = search("shake")
+    assert (shake["name"], shake["provider"], shake["servingG"]) == (name, "custom", 400)
+    assert (shake["nutrients"]["caloriesKcal"], shake["nutrients"]["proteinG"], shake["nutrients"]["carbsG"]) == (67.5, 10, None)
+    assert shake["nutrients"]["micronutrients"] == {"sodiumMg": 37.75}
+    assert [food["name"] for food in search("banana")] == [name, "Banana"]
+
+    # Logged again as one food, it stays one result with the same total.
+    again = {"date": day, "name": name, "mealType": "snack", "ingredients": [{
+        "name": name, "quantity": 400, "preparation": "as entered", "source": "custom", "sourceId": shake["sourceId"],
+        "servingG": 400, "nutrientsPer100g": shake["nutrients"]}]}
+    assert client.post("nutrition", json=again).json()["calories"] == 270
+    assert [food["name"] for food in search("protein shake")] == [name]
