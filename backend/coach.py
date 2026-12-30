@@ -73,6 +73,7 @@ def review(days, goals, period, topics):
                 continue
             value = mean(day[key] for day in recorded)
             row = {"key": key, "label": label, "value": amount(key, value, unit), "days": len(recorded)}
+            row["trend"] = [day.get(key) for day in days[-7:]]  # the app draws these as small bars
             earlier = [day[key] for day in before if day.get(key) is not None]
             if len(earlier) >= 4 and (len(recorded) >= 4 if weekly else key not in GROWING):
                 change = value - mean(earlier)

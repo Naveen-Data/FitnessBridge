@@ -1,5 +1,9 @@
+import json
+import logging
 import os
+import queue
 import secrets
+import threading
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -23,7 +27,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -40,7 +44,7 @@ import targets as intake
 import workout_review
 import zepp_status
 from analytics import bounds, daily, history, sleep_bounds, sleep_by_day
-from orchestrator import converse, orchestrate, report
+from orchestrator import OFF_TOPIC, converse, figures, orchestrate, report
 from workouts import (
     _combine_workout_records,
     _keep_readings,
@@ -508,6 +512,28 @@ def chat(item: s.Chat):
     return _saved(item, item.message, _answer(item))
 
 
+@api.post("/chat/stream")
+def chat_stream(item: s.Chat):
+    """The same answer as /chat as server-sent events: the words as they are written, then the whole reply."""
+    events = queue.Queue()
+
+    def work():
+        # Finishes and saves the answer even if the app stops listening.
+        try:
+            reply = _answer(item, lambda text: events.put({"delta": text}))
+            events.put({"reply": _saved(item, item.message, reply)})
+        except Exception as exc:
+            server_log.note("Chat stream failed", logging.ERROR, error=server_log.fault(exc))
+            events.put({"error": "The server could not answer. Try again."})
+        events.put(None)
+
+    threading.Thread(target=server_log.carry(work), daemon=True).start()
+    return StreamingResponse(
+        (f"data: {json.dumps(event)}\n\n" for event in iter(events.get, None)),
+        media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
 @api.get("/chats")
 def chats(conn=connection):
     """Every saved conversation, the last used first, named after its first question."""
@@ -542,11 +568,15 @@ def delete_chat(ident: UUID, conn=connection):
     return {"id": ident, "deleted": True}
 
 
-def _answer(item):
+def _answer(item, on_text=None):
     notice = None
     if ai.enabled():
         try:
-            return converse(item.message, item.history, item.timeZone)
+            reply = converse(item.message, item.history, item.timeZone, on_text)
+            # The app's own numbers, not the model's, so a chart can never disagree with the data.
+            if reply["text"].strip() == OFF_TOPIC:
+                return reply  # nothing to chart under a refusal
+            return reply | figures(*coach_data(item.timeZone), item.message)
         except ai.AIError as exc:
             notice = str(exc)
     result = orchestrate(*coach_data(item.timeZone), "daily", item.message)

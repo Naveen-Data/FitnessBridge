@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import json
+from contextlib import contextmanager
 import logging
 import logging.handlers
 from datetime import date, datetime, timedelta
@@ -359,16 +360,25 @@ def test_label_photo_gives_values_to_check(client, monkeypatch):
     assert client.post("nutrition/label", json={"photos": ["https://example.com/a.jpg"]}).status_code == 422
 
 
+def test_ai_answers_carry_figures_only_for_a_named_topic():
+    days = [{"sleep": 400}] * 14
+    shown = orchestrator.figures(days, {}, "How did I sleep?")
+    assert [part["title"] for part in shown["sections"]] == ["Recovery"] and shown["weekly"]
+    assert not orchestrator.figures(days, {}, "Sleep today?")["weekly"]
+    assert orchestrator.figures(days, {}, "Hello") == {}
+
+
 def test_weekly_review_uses_each_days_target_and_compares_weeks():
     def one(sleep, calories=None, target=None):
         return {"sleep": sleep, "calories": calories, "targets": target and {"calories": target}}
 
     days = [one(445)] * 7 + [one(410)] * 5 + [one(410, 2000, 2000), one(None, 2400, 3000)]
     recovery, nutrition = orchestrator.review(days, {}, "weekly", ["recovery", "nutrition"])
-    assert recovery["rows"] == [{"key": "sleep", "label": "Sleep", "value": "6h 50m", "days": 6, "change": "↓ 35m"}]
+    assert recovery["rows"] == [{"key": "sleep", "label": "Sleep", "value": "6h 50m", "days": 6, "change": "↓ 35m", "trend": [410] * 6 + [None]}]
     assert recovery["note"] == "No records for HRV, resting heart rate."
     assert nutrition["rows"] == [
-        {"key": "calories", "label": "Calories", "value": "2,200 kcal", "days": 2, "goal": "2,500 kcal", "share": 0.88}
+        {"key": "calories", "label": "Calories", "value": "2,200 kcal", "days": 2, "goal": "2,500 kcal", "share": 0.88,
+         "trend": [None] * 5 + [2000, 2400]}
     ]
     assert orchestrator.review([one(90.5, 76.5)], {}, "daily", ["recovery"])[0]["rows"][0]["value"] == "1h 31m"
     # A day in progress is not held against full days.
@@ -1590,6 +1600,29 @@ def test_workout_review_is_explained_once_and_reaches_the_coach(client, monkeypa
     client.post("chat", json={"message": "How was my workout?"})
     found = json.loads(sent[-1]["input"][-1]["output"])
     assert found[0]["workout"] == "Gym" and "To improve" in [part["title"] for part in found[0]["sections"]]
+
+
+def test_chat_streams_the_words_then_the_saved_reply(client, monkeypatch):
+    events = [
+        {"type": "response.output_text.delta", "delta": "Slept "},
+        {"type": "response.output_text.delta", "delta": "well."},
+        {"type": "response.completed", "response": {"status": "completed", "output": said("Slept well."), "usage": {"total_tokens": 10}}},
+    ]
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        assert kwargs["json"]["stream"]
+        body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+        yield httpx.Response(200, request=httpx.Request(method, url), text=body)
+
+    monkeypatch.setenv("COACH_KEY", "test")
+    monkeypatch.setattr("ai.httpx.stream", stream)
+    chat_id = str(uuid4())
+    sent = client.post("chat/stream", json={"message": "Hi", "chatId": chat_id})
+    assert sent.headers["content-type"].startswith("text/event-stream")
+    got = [json.loads(line[6:]) for line in sent.text.splitlines() if line]
+    assert got[:2] == [{"delta": "Slept "}, {"delta": "well."}] and got[2]["reply"]["text"] == "Slept well."
+    assert client.get("chats/" + chat_id).json() == [{"title": "Hi", "reply": got[2]["reply"]}]
 
 
 def test_chats_are_saved_listed_and_deleted(client, monkeypatch):
