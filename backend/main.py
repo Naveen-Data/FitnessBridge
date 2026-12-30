@@ -22,6 +22,7 @@ from fastapi import (
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import Field
 from sqlalchemy import select
@@ -80,6 +81,8 @@ allowed_origins = [
 server_log.start("api")
 # No public description of the API: it is a map for bots.
 app = FastAPI(title="FitnessBridge", lifespan=lifespan, openapi_url=None)
+# The whole food and workout history goes to the app on each load; it compresses to a fraction.
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 # Inside CORS, so the web app can read a refusal.
 app.add_middleware(mcp_server.BearerAuthASGI, api_token=token, open_paths=("/health",))
 app.add_middleware(
@@ -769,7 +772,6 @@ def ingest_bluetooth(samples: list[BluetoothSample]):
         db.lock(conn)
         if rows:
             db.upsert_samples(conn, list(rows.values()))
-            conn.execute(db.summaries.delete())
     return {"upserted": len(rows)}
 
 
