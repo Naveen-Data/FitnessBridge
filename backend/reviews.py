@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import delete, func, select
 
 import ai
+import body
 import coach_tools
 import db
 import plans
@@ -47,6 +48,13 @@ easier is one set less, light is about half the work with less weight, rest is n
 without a level it stands as planned, and an empty exercise list is a planned rest day.
 Without plannedToday suggest one session or rest from their goal, recovery and recent training, within their experience, equipment and injuries. note at most 40 words. actions: at most 3, such as how to warm up, what to focus on or when to stop. The exercises are shown elsewhere, so never list them.
 food: note at most 40 words with today's calorie and protein targets and what yesterday teaches. actions: one for each meal, such as "Breakfast: ...", at most 4, with amounts, mostly from foods they already eat, adding up to about the targets."""
+
+ABOUT_SCAN = """Review one body composition scan against the earlier ones and their goal. The figures and changes are shown beside your text, so do not list them all.
+note: at most 90 words: whether muscle and fat are moving the way their goal needs, since the last scan and over all of them, and what in their training, food and sleep since then fits that.
+Scans vary by themselves with water, food, exercise and time of day: a change of about half a kilo of muscle or one point of body fat may be nothing, so say so and trust the trend over several scans.
+days is what was logged since the last scan, often with gaps: name a cause only when it was recorded, and say when too little was.
+With one scan only, say where they stand and what the next one will show.
+actions: at most 3 for the time until the next scan, with amounts, the last being when to scan again and under the same conditions."""
 
 
 def _mark(*made_from):
@@ -141,6 +149,19 @@ def food(day, time_zone, write=False):
         "trained": coach_tools.get_workouts(day.isoformat(), day.isoformat()),
         "days": coach_tools.get_days(*_days_back(day, 7), time_zone),
     })
+
+
+def scan(day, time_zone, write=False):
+    """The review of one body scan. None without such a scan."""
+    with db.engine.connect() as conn:
+        found = [item for item in body.scans(conn) if item["date"] <= day]
+        if not found or found[-1]["date"] != day:
+            return None
+        key, mark = f"body:{day}", _mark(found)
+        said = _stored(conn, key, mark)
+    if said or not write or not ai.enabled():
+        return said
+    return _write(key, day, mark, ABOUT_SCAN, plans.ADVICE, "Body scan review", lambda: body.facts(day, time_zone))
 
 
 def morning(day, time_zone, write=False):

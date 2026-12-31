@@ -2126,3 +2126,56 @@ def test_background_reviews_wait_for_the_limit_and_try_again_later(client, monke
 ])
 def test_exercises_count_for_their_main_muscle(name, group):
     assert workout_review.muscle(name) == group
+
+
+def test_a_body_scan_is_read_checked_kept_and_compared(client, monkeypatch):
+    photo = {"photos": ["data:image/jpeg;base64,AAAA"]}
+
+    def sheet(**found):
+        return said(json.dumps({"readable": True, "date": "2026-04-20", "weight": 80.0, "muscle": 36.0, "fatPercent": 20.0, "fatMass": 16.0, "history": [], **found}))
+
+    past = [
+        {"date": "2026-01-10", "weight": 82.0, "muscle": 35.0, "fatPercent": 23.0},
+        {"date": "2026-02-10", "weight": None, "muscle": None, "fatPercent": None},  # crossed out
+        {"date": "2026-04-20", "weight": 80.0, "muscle": 36.0, "fatPercent": 20.0},  # the scan itself
+    ]
+    advice = said(json.dumps({"note": "More muscle, less fat.", "actions": ["Scan again in May."]}))
+    sent = fake_ai(monkeypatch, sheet(history=past, visceralFat=500), sheet(date=None, muscle=None, fatMass=30.0), sheet(weight=None), advice)
+    read = client.post("body/read", json=photo).json()
+    assert read == {
+        "date": "2026-04-20", "values": {"weight": 80.0, "muscle": 36.0, "fatPercent": 20.0, "fatMass": 16.0},  # 500 is no visceral fat level
+        "earlier": [{"date": "2026-01-10", "values": {"weight": 82.0, "muscle": 35.0, "fatPercent": 23.0}}], "warnings": [],
+    }
+    assert client.get("body").json() == []  # nothing is kept before it is checked
+    assert len(client.post("body/read", json=photo).json()["warnings"]) == 3
+    assert client.post("body/read", json=photo).status_code == 502
+
+    def save(**item):
+        return client.post("body", json=item)
+
+    assert save(date="2026-04-20", values={"weight": 800}).status_code == 422
+    found = save(**{key: read[key] for key in ("date", "values", "earlier")}).json()
+    assert [scan["date"] for scan in found] == ["2026-04-20", "2026-01-10"]
+    assert found[0]["rows"][:3] == [
+        {"key": "weight", "label": "Weight", "value": "80 kg", "change": "-2", "since": "2026-01-10"},
+        {"key": "muscle", "label": "Muscle", "value": "36 kg", "change": "+1", "since": "2026-01-10"},
+        {"key": "fatPercent", "label": "Body fat", "value": "20%", "change": "-3", "since": "2026-01-10"},
+    ]
+    assert "change" not in found[0]["rows"][3]  # the old scan had no fat mass
+
+    # The review is written once, and again only when the scans change.
+    def review(**params):
+        return client.get("body/2026-04-20/review", params=params).json()["review"]
+
+    assert review() is None
+    assert review(create=True)["note"] == review(create=True)["note"] == "More muscle, less fat." and len(sent) == 4
+    asked = json.loads(sent[3]["input"][0]["content"])
+    assert asked["since"] == "2026-01-10" and len(asked["allScans"]) == 2
+    assert client.get("body/2026-04-21/review", params={"create": True}).json()["review"] is None
+
+    # A second save of the day replaces it, and never the earlier scans already kept.
+    again = save(date="2026-04-20", values={"weight": 81}, earlier=[{"date": "2026-01-10", "values": {"weight": 99}}]).json()
+    assert [scan["values"]["weight"] for scan in again] == [81, 82] and review() is None
+    assert [scan["weight"] for scan in coach_tools.for_coach("UTC")["get_body_scans"][1]()] == [82, 81]
+    assert [scan["date"] for scan in client.delete("body/2026-04-20").json()] == ["2026-01-10"]
+    assert client.delete("body/2026-04-20").status_code == 404

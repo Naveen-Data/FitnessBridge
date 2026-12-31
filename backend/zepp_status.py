@@ -49,6 +49,7 @@ def summary(conn):
         "plans": True,  # and drafts a training week that waits for approval
         "review": True,  # and reviews a finished strength workout
         "daily": True,  # and any other workout, a day's food, and plans each morning
+        "body": True,  # and keeps and compares body composition scans
         "login": True,  # and takes a new Zepp token from the app
         "ok": not failed,
         "message": first["error"] if first else None,

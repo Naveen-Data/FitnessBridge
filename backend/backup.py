@@ -66,7 +66,7 @@ def restore(copy):
     with db.engine.begin() as conn:
         db.lock(conn)
         typed = conn.scalar(sa.select(sa.func.count()).select_from(db.logs).where(sa.or_(
-            db.logs.c.kind.in_(["nutrition", "weights", "chat"]),
+            db.logs.c.kind.in_(["nutrition", "weights", "chat", "body_scan"]),
             sa.and_(db.logs.c.kind == "workouts", sa.cast(db.logs.c.data, sa.Text).contains('"fitnessbridge"')),
         )))
         if typed or conn.scalar(sa.select(sa.func.count()).select_from(db.goals)):

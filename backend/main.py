@@ -34,6 +34,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as AnyHTTPException
 
 import ai
+import body
 import capture
 import db
 import mcp_server
@@ -539,6 +540,43 @@ def chat_stream(item: s.Chat):
         (f"data: {json.dumps(event)}\n\n" for event in iter(events.get, None)),
         media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
+
+
+@api.post("/body/read")
+def read_body(item: s.Label):
+    """The values on a photographed body composition sheet, to be checked before saving."""
+    try:
+        return body.read(item.photos)
+    except ai.AIError as exc:
+        raise HTTPException(502, str(exc)) from None
+
+
+@api.get("/body")
+def body_scans(conn=connection):
+    return body.compared(body.scans(conn))
+
+
+@api.post("/body")
+def save_body(item: s.BodyScan, conn=connection):
+    body.save(conn, item)
+    return body.compared(body.scans(conn))
+
+
+@api.delete("/body/{day}")
+def delete_body(day: Date, conn=connection):
+    if not body.delete(conn, day):
+        raise HTTPException(404, "Scan not found")
+    reviews.forget(conn, f"body:{day}")
+    return body.compared(body.scans(conn))
+
+
+@api.get("/body/{day}/review")
+def review_body(day: Date, timeZone: s.Zone = "UTC", create: bool = False):
+    """The coach on one scan against the ones before. Without `create` only what is already written."""
+    try:
+        return {"review": reviews.scan(day, timeZone, create), "notice": None}
+    except ai.AIError as exc:
+        return {"review": None, "notice": str(exc)}
 
 
 @api.get("/plans/latest")
