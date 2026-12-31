@@ -54,6 +54,13 @@ services:
       ZEPP_TOKEN: ${ZEPP_TOKEN:-}
       ZEPP_USER_ID: ${ZEPP_USER_ID:-}
       ZEPP_BASE_URL: ${ZEPP_BASE_URL:-https://api-mifit-us2.zepp.com}
+      # It also writes the coach's reviews and morning plan, so they are ready before the app is opened.
+      COACH_URL: ${COACH_URL:-}
+      COACH_KEY: ${COACH_KEY:-}
+      COACH_MODEL: ${COACH_MODEL:-}
+      LANGFUSE_PROJECT_ID: ${LANGFUSE_PROJECT_ID:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-}
       TZ: Asia/Kolkata
       LOG_DIR: /logs
       OCI_LOG_ID: ${OCI_LOG_ID:-}
