@@ -39,10 +39,10 @@ import db
 import mcp_server
 import nutrition as nutrition_service
 import plans
+import reviews
 import schemas as s
 import server_log
 import targets as intake
-import workout_review
 import zepp_status
 from analytics import bounds, daily, history, sleep_bounds, sleep_by_day
 from orchestrator import OFF_TOPIC, converse, figures, orchestrate, report
@@ -331,12 +331,14 @@ def weights(item: s.Weight, conn=connection):
 
 
 @api.post("/workouts")
-def workouts(item: s.Workout, conn=connection):
-    return save_workout(conn, item)
+def workouts(item: s.Workout, background: BackgroundTasks, conn=connection):
+    found = save_workout(conn, item)
+    background.add_task(reviews.after_workout, found["id"])
+    return found
 
 
 @api.put("/workouts/{workout_id}")
-def update_workout(workout_id: int, item: s.Workout, conn=connection):
+def update_workout(workout_id: int, item: s.Workout, background: BackgroundTasks, conn=connection):
     existing = conn.execute(
         select(db.logs).where(
             db.logs.c.kind == "workouts", db.logs.c.id == workout_id
@@ -367,32 +369,32 @@ def update_workout(workout_id: int, item: s.Workout, conn=connection):
         .values(date=item.date, data=merged)
     )
     conn.execute(db.summaries.delete().where(db.summaries.c.date.in_({existing.date, item.date})))
+    background.add_task(reviews.after_workout, workout_id)
     return {"id": workout_id, **merged, "editable": True}
 
 
 @api.get("/workouts/{workout_id}/review")
 def review_workout(workout_id: int, timeZone: s.Zone = "UTC", explain: bool = False):
-    # Not the usual connection: its lock would be held while the AI answers.
-    with db.engine.begin() as conn:
-        db.lock(conn)
-        row = conn.execute(select(db.logs).where(db.logs.c.kind == "workouts", db.logs.c.id == workout_id)).first()
-        if row is None:
-            raise HTTPException(404, "Workout not found")
-        found = workout_review.for_workout(conn, row, ZoneInfo(timeZone))
+    found = reviews.workout(workout_id, timeZone, explain)
     if found is None:
-        raise HTTPException(422, "Only workouts with exercises can be reviewed")
-    if lines := plans.review_lines(row.id, row.date):
-        found["sections"].insert(0, {"title": "Suggested and done", "lines": lines})
-    if explain and ai.enabled():
-        try:
-            found["advice"] = workout_review.explain(workout_review.as_text(found))
-        except ai.AIError as exc:
-            found["notice"] = str(exc)
+        raise HTTPException(404, "Workout not found")
     return found
 
 
+@api.get("/days/{day}/{kind}")
+def coach_day(day: Date, kind: Literal["plan", "food"], timeZone: s.Zone = "UTC", create: bool = False):
+    """The coach's plan for a morning, or review of a day's food. Without `create` only what is already written."""
+    try:
+        if kind == "plan":
+            review, notice = reviews.morning(day, timeZone, create)
+            return {"review": review, "notice": notice}
+        return {"review": reviews.food(day, timeZone, create), "notice": None}
+    except ai.AIError as exc:
+        return {"review": None, "notice": str(exc)}
+
+
 @api.post("/workouts/merge")
-def merge_workouts(item: s.WorkoutMerge, conn=connection):
+def merge_workouts(item: s.WorkoutMerge, background: BackgroundTasks, conn=connection):
     ids = list(dict.fromkeys(item.ids))
     if len(ids) < 2:
         raise HTTPException(422, "Select at least two different workouts")
@@ -445,6 +447,7 @@ def merge_workouts(item: s.WorkoutMerge, conn=connection):
         )
     )
     conn.execute(db.summaries.delete().where(db.summaries.c.date == keep.date))
+    background.add_task(reviews.after_workout, keep.id)
     return {"id": keep.id, **merged, "editable": True}
 
 
@@ -464,6 +467,7 @@ def delete_workout(workout_id: int, conn=connection):
                 kind="zepp_deleted", date=row.date, data={"sourceId": record["sourceId"]}
             ))
     conn.execute(db.logs.delete().where(db.logs.c.id == workout_id))
+    reviews.forget(conn, f"workout:{workout_id}")
     conn.execute(db.summaries.delete().where(db.summaries.c.date == row.date))
     return {"deleted": workout_id}
 
@@ -543,8 +547,8 @@ def plan_latest(timeZone: s.Zone = "UTC"):
 
 
 @api.get("/plans/approved")
-def plan_approved():
-    return plans.approved()
+def plan_approved(timeZone: s.Zone = "UTC"):
+    return plans.current(timeZone)
 
 
 @api.post("/plans")

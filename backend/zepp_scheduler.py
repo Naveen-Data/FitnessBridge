@@ -9,6 +9,7 @@ from fastapi import HTTPException
 import backup
 import db
 import log_sender
+import reviews
 import server_log
 from workouts import remove_duplicates
 from zepp_sync import ZONE, import_chart_range, import_recovery, import_steps
@@ -70,6 +71,13 @@ def run() -> None:
                 logger.error("Duplicate cleanup failed (%s)", type(exc).__name__, extra=_where(exc))
             last_day = today
         sync_day(today)
+        try:
+            signal.alarm(300)
+            reviews.catch_up()
+        except Exception as exc:
+            logger.error("Reviews failed (%s)", type(exc).__name__, extra=_where(exc))
+        finally:
+            signal.alarm(0)
         if last_backup != today:  # tried again in 10 minutes if it fails
             try:
                 signal.alarm(120)

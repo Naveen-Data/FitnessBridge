@@ -99,8 +99,9 @@ def get_workouts(start_date: str, end_date: str) -> list[dict]:
 
 
 def get_workout_review(workout_date: str, time_zone: str = "UTC") -> list[dict]:
-    """How the strength workouts of one day went: drop-off between sets, change since last time, sets per muscle this
-    week, recovery and food that day, and the weight and reps to use next for each exercise."""
+    """How the workouts of one day went. Strength: drop-off between sets, change since last time, sets per muscle this
+    week, and the weight and reps to use next for each exercise. Others, such as runs: effort, pace and heart rate for
+    each kilometre, and the times before. Both with recovery and food that day."""
     day = date.fromisoformat(workout_date)
     with db.engine.begin() as conn:
         db.lock(conn)

@@ -20,11 +20,12 @@ import backup
 import coach_tools
 import db
 import log_sender
-import plans
 import main
 import mcp_server
 import nutrition
 import orchestrator
+import plans
+import reviews
 import server_log
 import zepp_sync
 
@@ -1587,21 +1588,101 @@ def test_workout_review_compares_with_last_time_and_moves_the_weight_up(client):
     assert "You rested about 0:45 between them. Rest 2–3 minutes." in parts["To improve"]
     assert "more tired" not in parts["Next time"]  # nothing recorded is not bad recovery
     empty = client.post("workouts", json={"date": "2026-04-08", "name": "Run", "activityType": "running"}).json()["id"]
-    assert client.get(f"workouts/{empty}/review").status_code == 422
+    assert reviewed(client, empty)[0]["summary"] == "No figures were recorded."
     assert client.get("workouts/999999/review").status_code == 404
 
 
-def test_workout_review_is_explained_once_and_reaches_the_coach(client, monkeypatch):
+def written(note="Smaller jumps.", *items):
+    return said(json.dumps({"note": note, "items": [{"title": title, "text": text} for title, text in items]}))
+
+
+def test_workout_review_is_written_once_kept_and_reaches_the_coach(client, monkeypatch):
     ident = train(client, "2026-04-28", LEGS)
-    assert "advice" not in reviewed(client, ident, explain=True)[0]
-    sent = fake_ai(monkeypatch, 429, said("Smaller jumps."), called("get_workout_review", workout_date="2026-04-28"), said("Good."))
+    assert "advice" not in reviewed(client, ident, explain=True)[0]  # AI is off
+    sent = fake_ai(monkeypatch, 429, written("Smaller jumps.", ("Leg press", "Stay at 140 kg.")), called("get_workout_review", workout_date="2026-04-28"), said("Good."), written("Again."))
     assert "limit" in reviewed(client, ident, explain=True)[0]["notice"]
-    for _ in range(2):
-        assert reviewed(client, ident, explain=True)[0]["advice"] == "Smaller jumps."
+    for explain in (True, True, False):  # once written, it comes with the figures
+        reply, parts = reviewed(client, ident, explain=explain)
+        assert reply["advice"] == "Smaller jumps." and parts["Coach on each exercise"] == "Leg press: Stay at 140 kg."
     assert len(sent) == 2 and "Leg press: 140 kg" in sent[1]["input"][0]["content"]
     client.post("chat", json={"message": "How was my workout?"})
     found = json.loads(sent[-1]["input"][-1]["output"])
     assert found[0]["workout"] == "Gym" and "To improve" in [part["title"] for part in found[0]["sections"]]
+    # Changed sets need new words, written as they are saved.
+    client.put(f"workouts/{ident}", json={"date": "2026-04-28", "name": "Gym", "exercises": LEGS[:1]})
+    assert len(sent) == 5 and reviewed(client, ident)[0]["advice"] == "Again."
+    client.delete(f"workouts/{ident}")
+    with db.engine.connect() as conn:
+        assert not conn.scalar(db.sa.select(db.sa.func.count()).where(db.logs.c.kind == "review"))
+
+
+def test_a_run_is_reviewed_when_it_is_saved(client, monkeypatch):
+    client.put("goals", json={"age": 26})
+    sent = fake_ai(monkeypatch, written("Steady.", ("Pace", "Start slower.")))
+    client.post("workouts", json={"date": "2026-04-20", "name": "Run", "activityType": "running", "duration": 20, "activityData": {"distanceKm": 3}})
+    # 0.0045 degrees of latitude is 500 m; the second kilometre is slower.
+    route = [[17 + 0.0045 * step, 78, seconds, beats, 0] for step, seconds, beats in ((0, 0, 100), (1, 180, 140), (2, 360, 150), (3, 570, 170), (4, 780, 180))]
+    run = {"date": "2026-04-28", "name": "Run", "activityType": "running", "duration": 13, "route": route,
+           "activityData": {"distanceKm": 2.01, "averagePace": "6:28", "averageHeartRate": 155, "maxHeartRate": 180}}
+    ident = client.post("workouts", json=run).json()["id"]
+    assert len(sent) == 2
+    reply, parts = reviewed(client, ident)
+    assert reply["advice"] == "Steady." and parts["Coach on this session"] == "Pace: Start slower."
+    assert reply["summary"] == "2.01 km · 0h 13m · 6:28 /km · 155 bpm"
+    assert "155 bpm, 80% of the maximum estimated from your age. It peaked at 180 bpm." in parts["Effort"]
+    assert "Km 1: 5:58 /km at 145 bpm\nKm 2: 6:58 /km at 175 bpm" in json.loads(sent[1]["input"][0]["content"])["figures"]
+    assert "Each kilometre" not in parts  # the app draws them
+    assert parts["Times before"] == "2026-04-20: 3.00 km · 0h 20m"
+    client.post("workouts", json={"date": "2026-04-28", "name": "Stray", "activityType": "running", "duration": 0.5})
+    assert len(sent) == 2 and len(client.get("workouts").json()) == 3
+
+
+def test_food_reviews_and_the_morning_plan_are_written_once(client, monkeypatch):
+    clock = [datetime(2026, 4, 29, 4, tzinfo=UTC)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].replace(tzinfo=tz)
+
+    monkeypatch.setattr(reviews, "datetime", Clock)
+    reviews._failures.clear()
+
+    def meal(day, calories):
+        client.post("nutrition", json={"date": day, "name": "Dal", "calories": calories, "protein": 20})
+
+    def advice(note):
+        return {"note": note, "actions": []}
+
+    def get(day, kind, **params):
+        return client.get(f"days/{day}/{kind}", params=params).json()
+
+    today, yesterday = "2026-04-29", "2026-04-28"
+    meal(yesterday, 1500)
+    meal(today, 400)
+    plan = {"headline": "Go easy.", "recovery": advice("Slept."), "training": advice("Rest."), "food": advice("Eat.")}
+    assert get(yesterday, "food", create=True) == {"review": None, "notice": None}  # AI is off
+    sent = fake_ai(monkeypatch, said(json.dumps(advice("Low on protein."))), said(json.dumps(plan)), said(json.dumps(advice("Better."))), 500)
+    reviews.catch_up()
+    reviews.catch_up()
+    assert len(sent) == 1 and get(yesterday, "food")["review"]["note"] == "Low on protein."
+    assert get(today, "food", create=True)["review"] is None  # the day is not over
+    assert "10 AM" in get(today, "plan", create=True)["notice"] and len(sent) == 1  # and the night's sleep is not in
+    clock[0] = clock[0].replace(hour=10)
+    reviews.catch_up()
+    assert get(today, "plan", create=True) == {"review": plan, "notice": None} and len(sent) == 2
+    asked = json.loads(sent[1]["input"][0]["content"])
+    assert asked["yesterdaysReviews"] == {"food": "Low on protein."} and asked["plannedToday"] is None
+    clock[0] = clock[0].replace(hour=22)
+    reviews.catch_up()
+    assert get(today, "food")["review"]["note"] == "Better." and len(sent) == 3
+    meal(today, 300)  # eaten after the review: it no longer fits, and a failing AI is not asked for ever
+    for _ in range(5):
+        reviews.catch_up()
+    assert get(today, "food")["review"] is None and len(sent) == 6
+    clock[0] = datetime(2026, 4, 30, 9, tzinfo=UTC)
+    assert get(today, "plan")["review"] == plan  # still there the day after
+    assert client.get("days/2026-04-29/other").status_code == 422
 
 
 def test_chat_streams_the_words_then_the_saved_reply(client, monkeypatch):
@@ -1671,6 +1752,8 @@ def test_checkin_compares_the_approved_plan_with_what_was_logged(client, monkeyp
             sleep(0.05)
         raise AssertionError("the plan job never finished")
 
+    monkeypatch.setattr(plans, "MAIN_MUSCLES", ("chest",))  # this week only benches
+    monkeypatch.setattr(reviews, "after_workout", lambda ident: None)
     today = datetime.now(UTC).date()
     yesterday = (today - timedelta(days=1)).isoformat()
     moves = [
@@ -1705,6 +1788,73 @@ def test_checkin_compares_the_approved_plan_with_what_was_logged(client, monkeyp
     asked = json.loads(sent[3]["input"][0]["content"])["data"]["done"]
     assert asked == progress
     assert "Benched." in sent[5]["input"][0]["content"]  # the training coach hears it
+
+
+def test_a_plan_that_leaves_out_a_main_muscle_is_sent_back_once(client, monkeypatch):
+    def week(*names):
+        moves = [{"type": "strength", "name": name, "sets": 3, "reps": "8-10", "weightKg": None, "restSeconds": 90} for name in names]
+        return said(json.dumps({"goal": "Grow.", "summary": "Week.", "days": [{"day": "Day 2026-04-29", "focus": "Lift", "exercises": moves}]}))
+
+    def settled():
+        for _ in range(200):
+            found = client.get("plans/latest").json()
+            if found["status"] != "drafting":
+                return found
+            sleep(0.05)
+        raise AssertionError("the plan job never finished")
+
+    today = datetime.now(UTC).date().isoformat()
+    bench(client, today, 60)
+    client.post("workouts", json={"date": today, "name": "Watch", "activityType": "strength", "duration": 60})
+    advice = said(json.dumps({"note": "Fine.", "actions": []}))
+    push = ("Bench press", "Overhead press", "Leg press", "Leg curl")
+    sent = fake_ai(monkeypatch, advice, week(*push), week(*push, "Lat pulldown"), advice, advice, week(*push), week(*push), advice)
+    client.post("plans", json={})
+    assert [move["name"] for move in settled()["plan"]["days"][0]["exercises"]][-1] == "Lat pulldown"
+    data = json.loads(sent[1]["input"][0]["content"])["data"]
+    assert data["muscles"]["back"] == {"last7Days": 0, "last28Days": 0} and data["muscles"]["chest"]["last7Days"] == 1
+    assert data["sessionsWithoutExercises"] == 1 and data["nextTime"]["Bench press"].startswith("Bench press: 60 kg")
+    assert "no direct exercise for back." in json.loads(sent[2]["input"][0]["content"])["changeWanted"]
+    client.post("plans", json={"request": "Nothing for my back"})
+    assert settled()["status"] == "waiting" and len(sent) == 8  # asked again once, then left as it is
+
+
+def test_todays_session_gets_lighter_after_a_bad_night(client, monkeypatch):
+    def nights(sleep, hrv=80, pulse=55):
+        return [{"sleep": 450, "hrv": 80, "restingHeartRate": 55}] * 7 + [{"sleep": sleep, "hrv": hrv, "restingHeartRate": pulse}]
+
+    def move(kind, sets, reps, weight=None):
+        return {"type": kind, "name": "Row", "sets": sets, "reps": reps, "weightKg": weight, "restSeconds": 60}
+
+    today = datetime.now(UTC).date()
+    day = {"day": f"Day {today}", "focus": "Pull", "exercises": [move("strength", 3, "8-10", 35), move("strength", 1, "8", 2), move("running", 1, "20-30 minutes")]}
+
+    def fitted(*night):
+        found = plans.adjust(day, nights(*night))
+        return found.get("level"), [(item["sets"], item["reps"], item["weightKg"]) for item in found["exercises"]]
+
+    assert fitted(450) == (None, [(3, "8-10", 35), (1, "8", 2), (1, "20-30 minutes", None)])
+    assert fitted(340) == ("easier", [(2, "8-10", 35), (1, "8", 2), (1, "15-25 minutes", None)])
+    assert fitted(340, 60) == ("light", [(2, "8-10", 30), (1, "8", 2), (1, "10-20 minutes", None)])
+    assert fitted(290) == fitted(340, 60)
+    assert fitted(340, 60, 60) == ("rest", [])
+    assert plans.adjust(day, nights(None, None, None)) == day  # nothing recorded is not a bad night
+
+    # The app gets the lighter day, the stored plan stays, and doing the lighter day counts as done.
+    yesterday = (today - timedelta(days=1)).isoformat()
+    week = {"goal": "", "summary": "", "days": [{**day, "day": f"Day {yesterday}", "exercises": day["exercises"][:1]}, day]}
+    with db.engine.begin() as conn:
+        conn.execute(db.logs.insert().values(kind="plan", date=today, data={"status": "saved", "at": datetime.now(UTC).isoformat(), "plan": week}))
+    monkeypatch.setattr(plans, "_totals", lambda first, last, zone: [{"date": (today - timedelta(days=back)).isoformat(), "sleep": 340 if back < 2 else 450} for back in range(8, -1, -1)])
+    train(client, yesterday, [lifts("Row", (35, 8), (35, 8))])
+    first, now = client.get("plans/approved").json()["days"]
+    assert "level" not in first and now["level"] == "easier" and now["full"] == day and now["exercises"][0]["sets"] == 2
+    assert now["reasons"] == ["You slept 5h 40m. Aim for 7 to 8 hours."]
+    assert plans.approved() == week
+    done = client.get("plans/latest").json()["progress"]["days"][0]
+    assert done["status"] == "done" and done["level"] == "easier" and done["moves"][0]["suggested"] == "2 × 8-10 · 35 kg"
+    monkeypatch.setattr(plans, "adjust", lambda planned, days: {**planned, "level": "rest", "exercises": []})
+    assert plans._due(week["days"][0], today, [], [{"exercises": []}]) == week["days"][0]  # trained anyway: against the full one
 
 
 def test_a_planned_day_is_judged_by_its_training():

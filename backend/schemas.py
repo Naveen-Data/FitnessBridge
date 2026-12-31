@@ -257,6 +257,10 @@ class Goals(Model):
     goalType: Literal["lose_weight", "maintain", "build_muscle", "gain_weight"] | None = None
     age: Annotated[int, Field(ge=13, le=120)] | None = None
     sex: Literal["male", "female"] | None = None
+    # What the coach plans around.
+    experience: Literal["beginner", "intermediate", "advanced"] | None = None
+    equipment: Literal["gym", "dumbbells", "none"] | None = None
+    injuries: Annotated[str, Field(max_length=300)] | None = None
 
 
 class ZeppLogin(Model):
