@@ -123,6 +123,9 @@ def invalid(request: Request, exc: RequestValidationError):
 @app.exception_handler(AnyHTTPException)
 async def refused(request: Request, exc: AnyHTTPException):
     request.scope["log"]["reason"] = exc.detail
+    if exc.status_code == 502:
+        # Cloudflare puts its own page in place of a 502, and with it goes the reason meant for the user.
+        exc = AnyHTTPException(424, exc.detail, exc.headers)
     return await http_exception_handler(request, exc)
 
 
@@ -315,7 +318,7 @@ def capture_entry(item: s.Capture):
     try:
         return capture.read(
             item.text, item.photos, [food.model_dump(exclude_none=True) for food in item.usual], item.exercises, item.expect,
-            datetime.now(ZoneInfo(item.timeZone)).strftime("%A %Y-%m-%d %H:%M"),
+            datetime.now(ZoneInfo(item.timeZone)).strftime("%A %Y-%m-%d %H:%M"), item.scans,
         )
     except ai.AIError as exc:
         raise HTTPException(502, str(exc)) from None

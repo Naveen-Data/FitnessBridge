@@ -190,6 +190,8 @@ class Capture(Model):
     # Names the app knows, so the same exercise keeps one history.
     exercises: list[Name] = Field(default_factory=list, max_length=300)
     expect: Literal["any", "workout"] = "any"
+    # The app can open a photographed body composition sheet. Older ones cannot.
+    scans: bool = False
     timeZone: Zone = "UTC"
 
     @model_validator(mode="after")

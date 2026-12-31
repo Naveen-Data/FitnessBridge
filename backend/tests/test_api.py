@@ -295,7 +295,7 @@ def test_spoken_food_uses_known_values_only(client, monkeypatch):
     assert (unknown["food"], unknown["grams"], unknown["others"]) == (None, None, [])
     fake_ai(monkeypatch, said(json.dumps({"foods": []})))
     nothing = client.post("nutrition/spoken", json=body)
-    assert nothing.status_code == 502 and "No food was found" in nothing.json()["detail"]
+    assert nothing.status_code == 424 and "No food was found" in nothing.json()["detail"]
     assert client.post("nutrition/spoken", json={"text": "x" * 601}).status_code == 422
 
 
@@ -322,17 +322,21 @@ def test_capture_reads_a_workout_a_meal_or_a_question(client, monkeypatch):
     body = {"text": "two rotis", "usual": [{"name": "Roti", "servingG": 40}]}
     found = client.post("capture", json=body).json()
     assert (found["kind"], found["mealType"], found["foods"][0]["usual"], found["foods"][0]["grams"]) == ("food", "lunch", 0, 80)
-    assert client.post("capture", json={**body, "expect": "workout"}).status_code == 502
+    assert client.post("capture", json={**body, "expect": "workout"}).status_code == 424
 
     fake_ai(monkeypatch, said(json.dumps({**nothing, "kind": "question"})))
     assert client.post("capture", json={"text": "how did I sleep"}).json() == {"kind": "question", "daysAgo": 0}
-    assert client.post("capture", json={"photos": [photo]}).status_code == 502
+    assert client.post("capture", json={"photos": [photo]}).status_code == 424
     assert client.post("capture", json={}).status_code == 422
+
+    fake_ai(monkeypatch, said(json.dumps({**nothing, "kind": "body_scan"})))
+    assert client.post("capture", json={"photos": [photo], "scans": True}).json() == {"kind": "body_scan", "daysAgo": 0}
+    assert "under Trends" in client.post("capture", json={"photos": [photo]}).json()["detail"]
 
 
 def test_label_photo_gives_values_to_check(client, monkeypatch):
     photo = {"photos": ["data:image/jpeg;base64,AAAA"]}
-    assert client.post("nutrition/label", json=photo).status_code == 502
+    assert client.post("nutrition/label", json=photo).status_code == 424
     label = {
         "readable": True, "name": "Oat bar", "brand": "Local", "per": "100", "servingG": 40,
         "calories": 400, "protein": 10, "carbs": 60, "fat": 13, "fiber": None,
@@ -360,7 +364,7 @@ def test_label_photo_gives_values_to_check(client, monkeypatch):
     assert "serving size was not found" in client.post("nutrition/label", json=photo).json()["warnings"][0]
     fake_ai(monkeypatch, said(json.dumps({**label, "readable": False})))
     failed = client.post("nutrition/label", json=photo)
-    assert failed.status_code == 502 and "try again" in failed.json()["detail"]
+    assert failed.status_code == 424 and "try again" in failed.json()["detail"]
     assert client.post("nutrition/label", json={"photos": ["https://example.com/a.jpg"]}).status_code == 422
 
 
@@ -998,7 +1002,7 @@ def test_zepp_failure_is_reported_and_apple_takes_over(client, monkeypatch):
         raise ZeppAuthError("401")
 
     monkeypatch.setattr(ZeppClient, "get_steps", expired)
-    assert client.post("zepp/sync", params={"date": today}).status_code == 502
+    assert client.post("zepp/sync", params={"date": today}).status_code == 424
     status = client.get("zepp/status").json()
     assert status["ok"] is False and "token" in status["message"]
     data = client.get("daily", params={"date": today}).json()
@@ -1264,7 +1268,7 @@ def test_zepp_token_from_the_app_is_checked_encrypted_and_catches_up(client, mon
     monkeypatch.setattr(ZeppClient, "_request", lambda self, *args, **kwargs: {"data": {"summary": []}})
 
     today = datetime.now(zepp_sync.ZONE).date()
-    assert client.post("zepp/sync", params={"date": str(today)}).status_code == 502
+    assert client.post("zepp/sync", params={"date": str(today)}).status_code == 424
     status = client.get("zepp/status").json()
     assert not status["ok"] and "Settings" in status["message"]
     with db.engine.begin() as conn:
@@ -1273,7 +1277,7 @@ def test_zepp_token_from_the_app_is_checked_encrypted_and_catches_up(client, mon
         conn.execute(db.logs.update().where(db.logs.c.kind == "zepp_status").values(data=data))
 
     refused = client.put("zepp/login", json={"token": "another-expired-token"})
-    assert refused.status_code == 502 and "refused" in refused.json()["detail"]
+    assert refused.status_code == 424 and "refused" in refused.json()["detail"]
     assert client.put("zepp/login", json={"token": "fresh-token-from-the-app"}).json() == {"daysToFetch": 3}
     assert client.get("zepp/status").json()["ok"]
     assert {on for _, on in fetched} == {str(today - timedelta(days=back)) for back in range(4)}
@@ -2148,7 +2152,7 @@ def test_a_body_scan_is_read_checked_kept_and_compared(client, monkeypatch):
     }
     assert client.get("body").json() == []  # nothing is kept before it is checked
     assert len(client.post("body/read", json=photo).json()["warnings"]) == 3
-    assert client.post("body/read", json=photo).status_code == 502
+    assert client.post("body/read", json=photo).status_code == 424
 
     def save(**item):
         return client.post("body", json=item)
