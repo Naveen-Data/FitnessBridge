@@ -6,7 +6,7 @@ import re
 import ai
 import nutrition
 
-KINDS = ("food", "workout", "label", "question", "unclear")
+KINDS = ("food", "workout", "label", "body_scan", "question", "unclear")
 ACTIVITIES = ("strength", "running", "hyrox", "boxing", "swimming", "cycling", "mma", "custom")
 MEALS = ("breakfast", "lunch", "snack", "dinner")
 SET_TYPES = ("normal", "warm_up", "drop_set", "failure")
@@ -35,6 +35,7 @@ SCHEMA = _object(
     kind={"type": "string", "enum": list(KINDS), "description": (
         "food: something eaten or drunk, or a photo of a meal. workout: exercise that was done, or a photo of a workout log, "
         "whiteboard, machine display or fitness app. label: a photo of a packet's nutrition table. "
+        "body_scan: a photo of a body composition result, such as InBody's. "
         "question: the user asks something or wants advice. unclear: none of these"
     )},
     daysAgo={"type": "integer", "description": "0 for today or when no day was said, 1 for yesterday, and so on"},
@@ -90,7 +91,7 @@ def _workout(found):
     }
 
 
-def read(text, photos, usual, exercises, expect, now):
+def read(text, photos, usual, exercises, expect, now, scans=False):
     """What was logged, as {"kind", ...}. Food values come from the food lists, never from the AI."""
     question = {
         "now": now, "text": text or None, "usual": [{"number": index, **food} for index, food in enumerate(usual)],
@@ -124,6 +125,10 @@ def read(text, photos, usual, exercises, expect, now):
     if kind == "food":
         meal = found.get("mealType")
         return {**result, "mealType": meal if meal in MEALS else None, "foods": nutrition.match(found.get("foods"), usual)}
+    if kind == "body_scan" and photos:
+        if scans:
+            return result
+        raise ai.AIError("That looks like a body scan. Add it in Nutrition, under Trends.")
     if (kind == "label" and photos) or (kind == "question" and not photos):
         return result
     if kind == "question":
