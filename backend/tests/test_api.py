@@ -1819,6 +1819,29 @@ def test_a_plan_that_leaves_out_a_main_muscle_is_sent_back_once(client, monkeypa
     assert settled()["status"] == "waiting" and len(sent) == 8  # asked again once, then left as it is
 
 
+def test_the_morning_plan_is_only_written_again_when_the_session_changes(client, monkeypatch):
+    now = datetime.now(UTC)
+    today, calls, night = now.date(), [], {"sleep": 340, "hrv": 80}
+    usual = {"sleep": 450, "hrv": 80, "restingHeartRate": 55}
+    day = {"day": f"Day {today}", "focus": "Pull", "exercises": [{"type": "strength", "name": "Row", "sets": 3, "reps": "8", "weightKg": 40, "restSeconds": 60}]}
+    monkeypatch.setattr(reviews, "datetime", type("Noon", (datetime,), {"now": classmethod(lambda cls, zone=None: datetime(today.year, today.month, today.day, 12, tzinfo=zone))}))
+    monkeypatch.setattr(plans, "approved", lambda: {"days": [day]})
+    monkeypatch.setattr(plans, "_totals", lambda *_: [usual] * 7 + [{**usual, **night}])
+    monkeypatch.setattr(reviews.ai, "enabled", lambda: True)
+    monkeypatch.setattr(reviews.ai, "read", lambda *_: calls.append(1) or {"headline": "x"})
+
+    def opened(**readings):
+        night.update(readings)
+        reviews.morning(today, "UTC", True)
+        return len(calls)
+
+    assert opened() == 1
+    assert opened() == 1
+    assert opened(sleep=345) == 1  # still one set less: nothing new to say
+    assert opened(hrv=60) == 2  # now half the work
+    assert opened(hrv=59) == 2
+
+
 def test_todays_session_gets_lighter_after_a_bad_night(client, monkeypatch):
     def nights(sleep, hrv=80, pulse=55):
         return [{"sleep": 450, "hrv": 80, "restingHeartRate": 55}] * 7 + [{"sleep": sleep, "hrv": hrv, "restingHeartRate": pulse}]

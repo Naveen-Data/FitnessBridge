@@ -154,7 +154,8 @@ def morning(day, time_zone, write=False):
     if now.hour < 5 or not (slept or now.hour >= 10):
         return None, "Today's plan comes once last night's sleep has synced, or at 10 AM."
     planned = plans.on_day(plans.approved(), day, time_zone)
-    mark = _mark(planned, slept)
+    # Not the readings behind a lighter day: they shift a little with every sync, and the session stays the same.
+    mark = _mark(planned and planned.get("full", planned), planned and planned.get("level"), slept)
     with db.engine.connect() as conn:
         said = _stored(conn, key, mark)
     if said or not write or not ai.enabled():
