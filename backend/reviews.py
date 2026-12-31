@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, func, select
@@ -155,8 +155,10 @@ def morning(day, time_zone, write=False):
         return None, "Today's plan comes once last night's sleep has synced, or at 10 AM."
     planned = plans.on_day(plans.approved(), day, time_zone)
     # Not the readings behind a lighter day: they shift a little with every sync, and the session stays the same.
-    mark = _mark(planned and planned.get("full", planned), planned and planned.get("level"), slept)
     with db.engine.connect() as conn:
+        # Their goal, targets, equipment and injuries. Not the weight, which is logged often.
+        goals = {name: value for name, value in coach_tools._known(coach_tools._goals(conn)).items() if name != "currentWeight"}
+        mark = _mark(planned and planned.get("full", planned), planned and planned.get("level"), slept, goals)
         said = _stored(conn, key, mark)
     if said or not write or not ai.enabled():
         return said, None
@@ -179,7 +181,10 @@ _failures = Counter()  # so one that keeps failing cannot use up the day's AI
 
 
 def _attempt(name, call):
-    if _failures[name] >= 3:
+    # Counted anew every six hours, so a bad evening does not cost the review. At the day's limit it just waits.
+    now = datetime.now(UTC)
+    name = f"{name}:{now:%Y-%m-%d}:{now.hour // 6}"
+    if _failures[name] >= 3 or ai.spent():
         return
     try:
         found = call()
@@ -193,7 +198,7 @@ def _attempt(name, call):
 def after_workout(ident):
     """Written as soon as a workout is saved, so it is there when it is opened."""
     if ai.enabled():
-        _attempt(f"workout:{ident}:{datetime.now():%Y-%m-%d %H}", lambda: workout(ident, ZONE, write=True))
+        _attempt(f"workout:{ident}", lambda: workout(ident, ZONE, write=True))
 
 
 def catch_up():
@@ -208,7 +213,7 @@ def catch_up():
         ).order_by(db.logs.c.id)).all()
     for row in rows:
         if _reviewable(row.data):
-            _attempt(f"workout:{row.id}:{today}", lambda ident=row.id: workout(ident, ZONE, write=True))
+            _attempt(f"workout:{row.id}", lambda ident=row.id: workout(ident, ZONE, write=True))
     for day in (yesterday, today):
         _attempt(f"food:{day}", lambda day=day: food(day, ZONE, write=True))
     _attempt(f"morning:{today}", lambda: morning(today, ZONE, write=True))

@@ -290,7 +290,9 @@ def _gather(job):
     if done := compare(job.get("last") or {}, today, job["timeZone"]):
         facts["done"] = done
     # Dates and the like become text here, so the checkpoint holds only plain values.
-    return {"facts": {"today": today.strftime("%A %Y-%m-%d"), **json.loads(json.dumps(facts, default=str))}}
+    facts = json.loads(json.dumps(facts, default=str))
+    checked = "checkin" in job and facts.get("done") == job["facts"].get("done")
+    return {"facts": {"today": today.strftime("%A %Y-%m-%d"), "checked": checked, **facts}}
 
 
 def _untrained(plan):
@@ -304,8 +306,8 @@ def _agent(name):
     role, shape, reads = AGENTS[name]
 
     def run(job):
-        if name == "checkin" and "done" not in job["facts"]:
-            return {}  # no approved week to look back on
+        if name == "checkin" and ("done" not in job["facts"] or job["facts"]["checked"]):
+            return {}  # no approved week to look back on, or nothing new in it since the last draft
         known = {**job["facts"], **{key: job[key] for key in ("checkin", "recovery", "plan") if key in job}}
         ask = {"request": job.get("request", ""), "training": job.get("training") or None, "today": known["today"], "data": {key: known[key] for key in reads if key in known}}
         if job.get("change") and job.get(name):
@@ -349,7 +351,7 @@ def _graph():
         previous = node
     graph.add_node("approve", _approve)
     graph.add_edge(previous, "approve")
-    graph.add_conditional_edges("approve", lambda job: END if job["approved"] else "recovery_agent")
+    graph.add_conditional_edges("approve", lambda job: END if job["approved"] else "gather")  # days may have passed since the draft
     return graph
 
 
@@ -360,29 +362,41 @@ def _set(row_id, **changes):
         conn.execute(db.logs.update().where(db.logs.c.id == row_id).values(data={**data, **changes, "at": datetime.now(UTC).isoformat()}))
 
 
-def _run(row_id, thread, step):
-    """Take the job as far as it can go without the user."""
+def _run(row_id, thread, step, draft=None):
+    """Take the job as far as it can go without the user. An answer comes with the draft it is about."""
     try:
         dsn = db.url.set(drivername="postgresql").render_as_string(hide_password=False)
         with PostgresSaver.from_conn_string(dsn) as saver:
             saver.setup()  # makes its own tables the first time
-            job = _graph().compile(checkpointer=saver).invoke(step, {"configurable": {"thread_id": thread}})
+            graph, place = _graph().compile(checkpointer=saver), {"configurable": {"thread_id": thread}}
+            if draft:
+                # An earlier change may have failed halfway: go back to where this draft was waiting.
+                parts = {key: draft[key] for key in ("checkin", "recovery", "nutrition") if key in draft}
+                graph.update_state(place, {**parts, "plan": {key: value for key, value in draft.items() if key not in parts}}, as_node="nutrition_agent")
+            job = graph.invoke(step, place)
         _set(row_id, status="waiting" if "__interrupt__" in job else "saved", plan={**job["plan"], **{key: job[key] for key in ("checkin", "recovery", "nutrition") if key in job}}, last=job["facts"].get("done"), error=None)
     except Exception as exc:
         server_log.note("Plan job failed", logging.ERROR, error=server_log.fault(exc))
         _set(row_id, status="failed", error=str(exc) if isinstance(exc, ai.AIError) else "The plan could not be made. Try again.")
 
 
-def _background(row_id, thread, step):
-    threading.Thread(target=server_log.carry(_run), args=(row_id, thread, step), daemon=True).start()
+def _background(*args):
+    threading.Thread(target=server_log.carry(_run), args=args, daemon=True).start()
 
 
-def _public(row, time_zone):
-    data, today = row.data, datetime.now(ZoneInfo(time_zone)).date()
+def _state(data):
+    """Where a plan stands, and what went wrong if something did."""
     status, error = data["status"], data.get("error")
     # A restart mid-draft leaves nothing running to finish it.
     if status == "drafting" and datetime.now(UTC) - datetime.fromisoformat(data["at"]) > timedelta(minutes=10):
         status, error = "failed", "The plan was interrupted. Ask for it again."
+    # A change that failed does not take the draft with it.
+    return "waiting" if status == "failed" and data.get("plan") else status, error
+
+
+def _public(row, time_zone):
+    data, today = row.data, datetime.now(ZoneInfo(time_zone)).date()
+    status, error = _state(data)
     # A week in use is compared as it goes; a draft still shows how the week before it went.
     progress = compare(data["plan"], today, time_zone) if status == "saved" else data.get("last")
     plan = _fitted(data["plan"], time_zone) if status == "saved" else data.get("plan")
@@ -434,9 +448,9 @@ def decide(row_id, approve, change):
     with db.engine.begin() as conn:
         db.lock(conn)
         row = conn.execute(select(db.logs).where(db.logs.c.id == row_id, db.logs.c.kind == "plan")).first()
-        if not row or row.data["status"] != "waiting":
+        if not row or _state(row.data)[0] != "waiting":
             return None
-        data = {**row.data, "status": "drafting", "at": datetime.now(UTC).isoformat()}
+        data = {**row.data, "status": "drafting", "error": None, "at": datetime.now(UTC).isoformat()}
         conn.execute(db.logs.update().where(db.logs.c.id == row_id).values(data=data))
-    _background(row_id, data["thread"], Command(resume={"approve": approve, "change": change}))
+    _background(row_id, data["thread"], Command(resume={"approve": approve, "change": change}), data["plan"])
     return {"id": row_id, "status": "drafting", "plan": data.get("plan"), "progress": data.get("last"), "error": None}

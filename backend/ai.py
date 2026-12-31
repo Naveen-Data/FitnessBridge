@@ -43,8 +43,12 @@ def usage():
     return {"tokens": row.data["tokens"] if row else 0, "limit": DAILY_TOKENS}
 
 
+def spent():
+    return usage()["tokens"] >= DAILY_TOKENS
+
+
 def _check_limit():
-    if usage()["tokens"] >= DAILY_TOKENS:
+    if spent():
         raise AIError("Today's AI limit is reached. It starts over at midnight UTC.")
 
 

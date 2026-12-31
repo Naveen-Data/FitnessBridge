@@ -27,6 +27,7 @@ import orchestrator
 import plans
 import reviews
 import server_log
+import workout_review
 import zepp_sync
 
 
@@ -2020,3 +2021,108 @@ def test_food_search_finds_a_logged_meal_by_name(client, monkeypatch):
         "servingG": 400, "nutrientsPer100g": shake["nutrients"]}]}
     assert client.post("nutrition", json=again).json()["calories"] == 270
     assert [food["name"] for food in search("protein shake")] == [name]
+
+
+def test_a_failed_change_keeps_the_draft_and_a_later_one_uses_fresh_data(client, monkeypatch):
+    def advice(note):
+        return said(json.dumps({"note": note, "actions": []}))
+
+    def week(summary):
+        return said(json.dumps({"goal": "Grow.", "summary": summary, "days": []}))
+
+    def settled():
+        for _ in range(200):
+            found = client.get("plans/latest").json()
+            if found["status"] != "drafting":
+                return found
+            sleep(0.05)
+        raise AssertionError("the plan job never finished")
+
+    def decide(**answer):
+        assert client.post(f"plans/{plan_id}/decision", json=answer).status_code == 200
+        return settled()
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(days=3)
+
+    # The first change fails after the recovery coach has already answered.
+    sent = fake_ai(monkeypatch, advice("Rested."), week("First."), advice("Eat."), advice("Lost."), 500, advice("Tired."), week("Second."), advice("Eat more."), 500)
+    plan_id = client.post("plans", json={}).json()["id"]
+    first = settled()
+    failed = decide(approve=False, change="Easier")
+    assert failed["status"] == "waiting" and failed["error"] and failed["plan"] == first["plan"]
+
+    monkeypatch.setattr(plans, "datetime", Later)
+    second = decide(approve=False, change="Shorter")
+    assert (second["status"], second["error"], second["plan"]["summary"]) == ("waiting", None, "Second.")
+    asked = json.loads(sent[5]["input"][0]["content"])
+    assert asked["today"].endswith(Later.now(UTC).date().isoformat())
+    assert asked["changeWanted"] == "Shorter" and asked["previousAnswer"]["note"] == "Rested."
+
+    # Approving after another failure keeps the draft as it was shown, without asking the AI.
+    assert decide(approve=False, change="Longer")["plan"] == second["plan"]
+    count = len(sent)
+    saved = decide(approve=True)
+    assert saved["status"] == "saved" and saved["plan"] == second["plan"] and len(sent) == count
+
+
+def test_the_coach_can_look_up_the_approved_week(client, monkeypatch):
+    look = coach_tools.for_coach("UTC")["get_plan"][1]
+    assert "No week" in look()["note"]
+    today = datetime.now(UTC).date()
+    move = {"type": "strength", "name": "Row", "sets": 3, "reps": "8", "weightKg": 40, "restSeconds": 60}
+    week = {"goal": "", "summary": "", "days": [{"day": f"Day {today}", "focus": "Pull", "exercises": [move]}]}
+    with db.engine.begin() as conn:
+        conn.execute(db.logs.insert().values(kind="plan", date=today, data={"status": "saved", "at": datetime.now(UTC).isoformat(), "plan": week}))
+    monkeypatch.setattr(plans, "_totals", lambda *_: [{"sleep": 450}] * 7 + [{"sleep": 340}])
+    sent = fake_ai(monkeypatch, called("get_plan"), said("Row, two sets."))
+    assert client.post("chat", json={"message": "What should I train today?"}).json()["text"] == "Row, two sets."
+    found = json.loads(sent[-1]["input"][-1]["output"])["days"][0]
+    assert found["level"] == "easier" and found["exercises"][0]["sets"] == 2
+
+
+def test_the_morning_plan_follows_a_changed_goal_but_not_the_weight(client, monkeypatch):
+    today, calls = datetime.now(UTC).date(), []
+    monkeypatch.setattr(reviews, "datetime", type("Noon", (datetime,), {"now": classmethod(lambda cls, zone=None: datetime(today.year, today.month, today.day, 12, tzinfo=zone))}))
+    monkeypatch.setattr(reviews.ai, "enabled", lambda: True)
+    monkeypatch.setattr(reviews.ai, "read", lambda *_: calls.append(1) or {"headline": "x"})
+
+    def opened(**goals):
+        assert client.put("goals", json=goals).status_code == 200
+        reviews.morning(today, "UTC", True)
+        return len(calls)
+
+    assert opened(goalType="build_muscle", currentWeight=70) == 1
+    assert opened(goalType="build_muscle", currentWeight=71) == 1
+    assert opened(goalType="lose_weight", currentWeight=71) == 2
+    assert opened(goalType="lose_weight", injuries="Sore shoulder") == 3
+
+
+def test_background_reviews_wait_for_the_limit_and_try_again_later(client, monkeypatch):
+    clock, spent, asked = [datetime(2026, 4, 28, 22, tzinfo=UTC)], [True], []
+    monkeypatch.setattr(reviews, "datetime", type("Clock", (datetime,), {"now": classmethod(lambda cls, zone=None: clock[0].replace(tzinfo=zone))}))
+    monkeypatch.setattr(reviews.ai, "spent", lambda: spent[0])
+    reviews._failures.clear()
+
+    def attempt(times):
+        for _ in range(times):
+            reviews._attempt("food:2026-04-28", lambda: asked.append(1) or {"notice": "Failed"})
+        return len(asked)
+
+    assert attempt(5) == 0  # the day's limit is reached: nothing asked, nothing held against it
+    spent[0] = False
+    assert attempt(5) == 3
+    clock[0] += timedelta(hours=8)
+    assert attempt(5) == 6
+
+
+@pytest.mark.parametrize(("name", "group"), [
+    ("Close-grip lat pulldown", "back"), ("Close grip cable row", "back"), ("Close-grip bench press", "triceps"), ("Bench press close grip", "triceps"),
+    ("Triceps pushdown", "triceps"), ("Dumbbell press", "chest"), ("Machine press", "chest"), ("Incline dumbbell press", "chest"), ("Push press", "shoulders"),
+    ("Landmine press", "shoulders"), ("Seated dumbbell press", "shoulders"), ("Overhead press", "shoulders"), ("Leg press", "quadriceps"),
+    ("Pike push-up", "shoulders"), ("Dumbbell pullover", "back"), ("Glute ham raise", "hamstrings"), ("Cable pull-through", "glutes"),
+])
+def test_exercises_count_for_their_main_muscle(name, group):
+    assert workout_review.muscle(name) == group
