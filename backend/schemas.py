@@ -140,6 +140,37 @@ class Label(Model):
     photos: list[Photo] = Field(min_length=1, max_length=3)
 
 
+class BodyValues(Model):
+    """One body composition result. Each limit is the largest or smallest believable value."""
+
+    weight: Annotated[float, Field(ge=20, le=400)]
+    muscle: Annotated[float, Field(ge=5, le=100)] | None = None
+    fatPercent: Annotated[float, Field(ge=1, le=75)] | None = None
+    fatMass: Annotated[float, Field(ge=0.5, le=250)] | None = None
+    visceralFat: Annotated[float, Field(ge=1, le=60)] | None = None
+    waistHip: Annotated[float, Field(ge=0.5, le=1.6)] | None = None
+    score: Annotated[float, Field(ge=1, le=150)] | None = None
+    restingEnergy: Annotated[float, Field(ge=500, le=5000)] | None = None
+    water: Annotated[float, Field(ge=5, le=150)] | None = None
+    protein: Annotated[float, Field(ge=1, le=60)] | None = None
+    mineral: Annotated[float, Field(ge=0.5, le=20)] | None = None
+    leftArm: Annotated[float, Field(ge=0.2, le=20)] | None = None
+    rightArm: Annotated[float, Field(ge=0.2, le=20)] | None = None
+    trunk: Annotated[float, Field(ge=5, le=100)] | None = None
+    leftLeg: Annotated[float, Field(ge=1, le=40)] | None = None
+    rightLeg: Annotated[float, Field(ge=1, le=40)] | None = None
+
+
+class PastScan(Model):
+    date: Date
+    values: BodyValues
+
+
+class BodyScan(PastScan):
+    # Printed on the same sheet; kept only for days without a scan of their own.
+    earlier: list[PastScan] = Field(default_factory=list, max_length=20)
+
+
 class UsualFood(Model):
     name: Name
     servingG: Annotated[float, Field(gt=0, le=100000)] | None = None

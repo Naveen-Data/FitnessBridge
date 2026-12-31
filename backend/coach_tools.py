@@ -160,7 +160,24 @@ def get_profile() -> dict:
         return _known(targets.apply(conn, _goals(conn)))
 
 
-FUNCTIONS = (get_days, get_sleep_review, get_workouts, get_workout_review, get_exercise_history, get_food_log, get_profile)
+def get_plan(time_zone: str = "UTC") -> dict:
+    """The approved training week, day by day, with exercises, sets and weights. Today is already made to fit last night:
+    a level (easier, light or rest) says it was made lighter, reasons say why, and full is the session as first planned."""
+    import plans  # it looks things up here itself
+
+    return plans.current(time_zone) or {"note": "No week has been planned and approved yet."}
+
+
+def get_body_scans() -> list[dict]:
+    """Every body composition scan, such as InBody, oldest first: weight, skeletal muscle and fat mass in kg, body fat in
+    percent, visceral fat level and lean kg of each limb. Changes under half a kilo or one point may be only water."""
+    import body  # it looks things up here itself
+
+    with db.engine.connect() as conn:
+        return [{"date": scan["date"].isoformat(), **scan["values"]} for scan in body.scans(conn)]
+
+
+FUNCTIONS = (get_plan, get_body_scans, get_days, get_sleep_review, get_workouts, get_workout_review, get_exercise_history, get_food_log, get_profile)
 
 
 def for_coach(time_zone):
@@ -170,7 +187,7 @@ def for_coach(time_zone):
         "end_date": {"type": "string", "description": "YYYY-MM-DD, included"},
     }
     fields = {
-        "get_days": dates, "get_workouts": dates, "get_food_log": dates, "get_profile": {},
+        "get_days": dates, "get_workouts": dates, "get_food_log": dates, "get_profile": {}, "get_plan": {}, "get_body_scans": {},
         "get_sleep_review": {"night_date": {"type": "string", "description": "YYYY-MM-DD, the day of waking up; today for last night"}},
         "get_workout_review": {"workout_date": {"type": "string", "description": "YYYY-MM-DD; get_workouts lists the days"}},
         "get_exercise_history": {
@@ -188,7 +205,10 @@ def for_coach(time_zone):
     def slept(night_date):
         return get_sleep_review(night_date, time_zone)
 
-    in_zone = {"get_days": days, "get_sleep_review": slept, "get_workout_review": reviewed}
+    def planned():
+        return get_plan(time_zone)
+
+    in_zone = {"get_plan": planned, "get_days": days, "get_sleep_review": slept, "get_workout_review": reviewed}
 
     return {
         function.__name__: ({

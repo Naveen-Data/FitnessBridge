@@ -15,15 +15,15 @@ from analytics import history, hours
 # First match wins, so "leg curl" is not biceps and "upright row" is not back. The main muscle only.
 MUSCLES = [(group, re.compile(pattern, re.IGNORECASE)) for group, pattern in (
     ("calves", r"calf|calves|tibialis"),
-    ("hamstrings", r"romanian|stiff|leg curl|hamstring|nordic|good morning"),
-    ("abs", r"crunch|plank|leg raise|knee raise|russian|ab wheel|heel touch|sit.?up|mountain climber"),
-    ("glutes", r"hip thrust|glute|hip abduction|sumo|cable kickback|swing"),
+    ("hamstrings", r"romanian|stiff|leg curl|hamstring|glute.?ham|nordic|good morning"),
+    ("abs", r"crunch|plank|leg raise|knee raise|russian|ab wheel|heel touch|sit.?up|mountain climber|pallof"),
+    ("glutes", r"hip thrust|glute|hip abduction|sumo|cable kickback|swing|pull.?through"),
     ("quadriceps", r"squat|leg press|leg extension|lunge|step.?up"),
-    ("shoulders", r"shoulder|overhead press|military|arnold|lateral raise|front raise|rear delt|reverse fly|face pull|upright row|shrug"),
-    ("triceps", r"tricep|push.?down|skull|close.?grip|kickback"),
+    ("shoulders", r"shoulder|overhead press|military|arnold|lateral raise|front raise|rear delt|reverse fly|face pull|upright row|shrug|(push|landmine|strict|\bz|seated dumbbell|standing (dumbbell|barbell)) press|(pike|handstand) push"),
+    ("triceps", r"tricep|push.?down|skull|kickback|(jm|french) press|^(?=.*close.?grip).*(bench|press|push)"),
     ("biceps", r"curl"),
-    ("back", r"\brow|pull.?down|pull.?up|chin.?up|deadlift|back extension|rack pull"),
-    ("chest", r"bench|chest|fly|pec|push.?up|incline|decline|\bdips?\b"),
+    ("back", r"\brow|pull.?down|pull.?up|chin.?up|deadlift|back extension|rack pull|pullover|superman"),
+    ("chest", r"bench|chest|fly|pec|push.?up|incline|decline|\bdips?\b|\bpress"),
 )]
 # Small, one-joint moves suit higher reps.
 ISOLATION = re.compile(r"raise|fly|curl|extension|push.?down|kickback|crunch|face pull|pec deck|abduction|shrug", re.IGNORECASE)
