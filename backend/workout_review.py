@@ -22,15 +22,24 @@ MUSCLES = [(group, re.compile(pattern, re.IGNORECASE)) for group, pattern in (
     ("shoulders", r"shoulder|overhead press|military|arnold|lateral raise|front raise|rear delt|reverse fly|face pull|upright row|shrug|(push|landmine|strict|\bz|seated dumbbell|standing (dumbbell|barbell)) press|(pike|handstand) push"),
     ("triceps", r"tricep|push.?down|skull|kickback|(jm|french) press|^(?=.*close.?grip).*(bench|press|push)"),
     ("biceps", r"curl"),
-    ("back", r"\brow|pull.?down|pull.?up|chin.?up|deadlift|back extension|rack pull|pullover|superman"),
+    ("back", r"\brow|\blats?\b|pull.?down|pull.?up|chin.?up|deadlift|back extension|rack pull|pullover|superman"),
     ("chest", r"bench|chest|fly|pec|push.?up|incline|decline|\bdips?\b|\bpress"),
 )]
 # Small, one-joint moves suit higher reps.
 ISOLATION = re.compile(r"raise|fly|curl|extension|push.?down|kickback|crunch|face pull|pec deck|abduction|shrug", re.IGNORECASE)
 
 
+MOVEMENT = re.compile(r"pull.?up|chin.?up|push.?up|push.?down|pull|row|curl|press|raise|fly|squat|extension|lunge|deadlift|crunch|kickback|thrust", re.IGNORECASE)
+
+
 def muscle(name):
     return next((group for group, pattern in MUSCLES if pattern.search(name)), None)
+
+
+def movement(name):
+    """The muscle and the motion, so that two variants of one exercise count as the same. None if either is unknown."""
+    group, motion = muscle(name), MOVEMENT.search(name)
+    return (group, re.sub(r"[^a-z]", "", motion[0].lower())) if group and motion else None
 
 
 def _working(exercise):
@@ -70,15 +79,15 @@ def _next(exercise):
         most = max(map(_reps, sets))
         if most >= 20:
             return f"{name}: add a little weight or a harder version. {most} reps is past the useful range."
-        return f"{name}: 3 sets, aiming for {most + 1} reps{side} or more."
+        return f"{name}: aim for {most + 1} reps{side} or more."
     low, high = 8, 15 if ISOLATION.search(name) else 12
     handled = [lift["weight"] for lift in sets if _reps(lift) >= low]
     weight = max(handled) if handled else min(lift["weight"] for lift in sets)
     done = [_reps(lift) for lift in sets if lift["weight"] == weight]
     if weight and len(done) >= 2 and min(done) >= high:
         weight += 10 if weight >= 100 else 5 if weight >= 20 else 2.5
-        return f"{name}: go up to about {weight:g} kg, 3 sets of {low} reps{side} or more."
-    return f"{name}: {weight:g} kg, 3 sets of {low}–{high} reps{side}."
+        return f"{name}: go up to about {weight:g} kg for {low} reps{side} or more."
+    return f"{name}: {weight:g} kg for {low}–{high} reps{side}."
 
 
 def _slips(exercise):
@@ -192,7 +201,7 @@ def analyse(workout, earlier, week, days, today):
     if any("–" in text for text in steps):
         steps.append("Add weight once every set reaches the higher number.")
     if worn:
-        steps.insert(0, "You were more tired than usual. If that has not changed, do one set less per exercise or rest a day.")
+        steps.insert(0, "You were more tired than usual. If that has not changed, take the next session easier.")
     volume = sum(lift["weight"] * (lift["reps"] + (lift.get("repsRight") or 0)) for item in exercises for lift in item["sets"])
     facts = [f"{sum(len(_working(item)) for item in exercises)} working sets"]
     if volume:

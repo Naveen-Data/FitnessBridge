@@ -192,11 +192,22 @@ def _compare_day(planned, sessions):
             lifted.setdefault(item["name"].casefold(), (item["name"], []))[1].extend(working)
     types = {_type(move) for move in planned["exercises"]}
     logged = {session.get("activityType") or "strength" for session in sessions}
+    # Every exact name first, so a variant never takes the sets of the exercise the plan did name.
+    strength = [move["name"] for move in planned["exercises"] if _type(move) == "strength"]
+    matched = {name: lifted.pop(name.casefold()) for name in strength if name.casefold() in lifted}
+    instead = {}
+    for name in strength:
+        wanted = name not in matched and workout_review.movement(name)
+        if wanted and (key := next((key for key, (other, _) in lifted.items() if workout_review.movement(other) == wanted), None)):
+            matched[name] = lifted.pop(key)
+            instead[name] = matched[name][0]
     for move in planned["exercises"]:
         kind, done, detail = _type(move), None, True
         if kind == "strength":
-            sets = lifted.pop(move["name"].casefold(), ("", []))[1]
+            sets = matched.get(move["name"], ("", []))[1]
             done = _lifted(sets) or None
+            if done and move["name"] in instead:
+                done = f"{instead[move['name']]}, {done}"
             # A watch logs lifting without its exercises; then only the session itself can be compared.
             detail = kind not in logged or any(session.get("exercises") for session in sessions)
             short |= detail and len(sets) < move["sets"]
