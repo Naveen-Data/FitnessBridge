@@ -36,7 +36,7 @@ note: at most 40 words, starting with the verdict, such as "Right session, a bit
 checks: these titles in this order, text at most 30 words each:
 "Your day": sleep, HRV and resting heart rate against their usual in days, and how hard that allowed them to go.
 "Muscles" (without exercises, "Session"): whether this was the right choice after recentWorkouts and what the plan asked for.
-"Amount": whether the sets, time and load suited that day, against the sets suggested under Suggested and done and their usual sessions. Say the number that would have suited.
+"Amount": whether the sets, time and load suited that day. Weigh their recovery and usual sessions as much as the sets suggested: a few sets over the plan can be fine, so say so when it is. Judge load only from their reps or earlier sessions. Give the range of sets that would have suited.
 "Next time": the one or two changes that matter most, such as exercise order, weights or sets.
 "Food": the protein and calories still to eat that day and one thing to eat; the day may not be over.
 An exercise done in place of a planned one for the same muscle and movement counts as done. Say when something was not recorded instead of judging it.
