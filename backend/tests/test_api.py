@@ -1563,10 +1563,10 @@ def test_workout_review_finds_what_a_coach_would(client):
     assert "split squat: 30 to 40 kg was a big jump. Reps fell from 10 to 5" in parts["To improve"]
     assert "Hamstrings got 4 sets this week against 8" in parts["To improve"]
     assert "Leg press" not in parts["To improve"]
-    assert "Bulgarian split squat: 30 kg, 3 sets of 8–12 reps each side." in parts["Next time"]
-    assert "Leg press: 140 kg, 3 sets of 8–12" in parts["Next time"]
-    assert "Leg extension: 45 kg, 3 sets of 8–15" in parts["Next time"]
-    assert "Hanging Leg Raises: 3 sets, aiming for 12 reps" in parts["Next time"]
+    assert "Bulgarian split squat: 30 kg for 8–12 reps each side." in parts["Next time"]
+    assert "Leg press: 140 kg for 8–12" in parts["Next time"]
+    assert "Leg extension: 45 kg for 8–15" in parts["Next time"]
+    assert "Hanging Leg Raises: aim for 12 reps" in parts["Next time"]
     assert "more tired than usual" in parts["Next time"]
     assert "HRV was 57 ms, below your usual 82" in parts["Recovery and food"]
 
@@ -1588,7 +1588,7 @@ def test_workout_review_compares_with_last_time_and_moves_the_weight_up(client):
     ])
     _, parts = reviewed(client, second)
     assert parts["Went well"] == "Bench press: new best, 60 kg × 12. Last time 60 kg × 10."
-    assert "Bench press: go up to about 65 kg, 3 sets of 8 reps or more." in parts["Next time"]
+    assert "Bench press: go up to about 65 kg for 8 reps or more." in parts["Next time"]
     assert "squat: down from 100 kg × 8 to 90 kg × 8." in parts["To improve"]
     assert "You rested about 0:45 between them. Rest 2–3 minutes." in parts["To improve"]
     assert "more tired" not in parts["Next time"]  # nothing recorded is not bad recovery
@@ -1597,8 +1597,22 @@ def test_workout_review_compares_with_last_time_and_moves_the_weight_up(client):
     assert client.get("workouts/999999/review").status_code == 404
 
 
+def test_a_variant_of_a_planned_exercise_counts_as_done():
+    def moved(name, sets=2):
+        return {"type": "strength", "name": name, "sets": sets, "reps": "8-12", "weightKg": None}
+
+    planned = {"day": "x", "focus": "Pull", "exercises": [moved("Lat pulldown"), moved("Seated cable row"), moved("Close grip lat pulls", 1), moved("Dumbbell curl")]}
+    names = ("Close grip lat pull down", "Pull-up", "Wide grip seated rows", "Lat pulldown", "Inclined biceps curls", "Hammer curl", "Leg curl")
+    found = plans._compare_day(planned, [{"exercises": [lifts(name, (40, 10), (40, 9)) for name in names]}])
+    done = [move["done"] for move in found["moves"]]
+    assert not done[0].startswith("Lat")  # the exercise itself is not named again
+    assert [text.split(", ")[0] for text in done[1:]] == ["Wide grip seated rows", "Close grip lat pull down", "Inclined biceps curls"]
+    assert found["extra"] == ["Pull-up", "Hammer curl", "Leg curl"] and found["status"] == "done"
+
+
 def written(note="Smaller jumps.", *items):
-    return said(json.dumps({"note": note, "items": [{"title": title, "text": text} for title, text in items]}))
+    checks = [{"title": "Amount", "text": "About 10 sets would have suited."}]
+    return said(json.dumps({"note": note, "checks": checks, "items": [{"title": title, "text": text} for title, text in items]}))
 
 
 def test_workout_review_is_written_once_kept_and_reaches_the_coach(client, monkeypatch):
@@ -1609,7 +1623,10 @@ def test_workout_review_is_written_once_kept_and_reaches_the_coach(client, monke
     for explain in (True, True, False):  # once written, it comes with the figures
         reply, parts = reviewed(client, ident, explain=explain)
         assert reply["advice"] == "Smaller jumps." and parts["Coach on each exercise"] == "Leg press: Stay at 140 kg."
+    assert parts["Verdict"] == "Amount: About 10 sets would have suited."
     assert len(sent) == 2 and "Leg press: 140 kg" in sent[1]["input"][0]["content"]
+    asked = json.loads(sent[1]["input"][0]["content"])
+    assert asked["recentWorkouts"] and asked["days"]["days"] and asked["exercises"][0]["sets"]
     client.post("chat", json={"message": "How was my workout?"})
     found = json.loads(sent[-1]["input"][-1]["output"])
     assert found[0]["workout"] == "Gym" and "To improve" in [part["title"] for part in found[0]["sections"]]
@@ -1784,7 +1801,7 @@ def test_checkin_compares_the_approved_plan_with_what_was_logged(client, monkeyp
     workout = client.get("workouts").json()[0]["id"]
     assert client.get(f"workouts/{workout}/review").json()["sections"][0] == {
         "title": "Suggested and done",
-        "lines": ["Bench press: suggested 2 × 6-8 · 60 kg, did 6 × 60 kg.", "Easy run: suggested 20 minutes, not done.", "Easy walk: suggested 10 minutes, not done."],
+        "lines": ["Bench press: suggested 2 × 6-8 · 60 kg, did 6 × 60 kg.", "Easy run: suggested 20 minutes, not done.", "Easy walk: suggested 10 minutes, not done.", "Sets that day: 2 suggested, 1 done, 1 fewer than planned."],
     }
     client.post("plans", json={})
     draft = settled()

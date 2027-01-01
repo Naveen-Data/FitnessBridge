@@ -192,11 +192,22 @@ def _compare_day(planned, sessions):
             lifted.setdefault(item["name"].casefold(), (item["name"], []))[1].extend(working)
     types = {_type(move) for move in planned["exercises"]}
     logged = {session.get("activityType") or "strength" for session in sessions}
+    # Every exact name first, so a variant never takes the sets of the exercise the plan did name.
+    strength = [move["name"] for move in planned["exercises"] if _type(move) == "strength"]
+    matched = {name: lifted.pop(name.casefold()) for name in strength if name.casefold() in lifted}
+    instead = {}
+    for name in strength:
+        wanted = name not in matched and workout_review.movement(name)
+        if wanted and (key := next((key for key, (other, _) in lifted.items() if workout_review.movement(other) == wanted), None)):
+            matched[name] = lifted.pop(key)
+            instead[name] = matched[name][0]
     for move in planned["exercises"]:
         kind, done, detail = _type(move), None, True
         if kind == "strength":
-            sets = lifted.pop(move["name"].casefold(), ("", []))[1]
+            sets = matched.get(move["name"], ("", []))[1]
             done = _lifted(sets) or None
+            if done and move["name"] in instead:
+                done = f"{instead[move['name']]}, {done}"
             # A watch logs lifting without its exercises; then only the session itself can be compared.
             detail = kind not in logged or any(session.get("exercises") for session in sessions)
             short |= detail and len(sets) < move["sets"]
@@ -258,6 +269,12 @@ def review_lines(workout_id, day, time_zone="UTC"):
     lines = [f"{move['name']}: suggested {move['suggested']}, " + (f"did {move['done']}." if move["done"] else "not done." if move["detail"] else "sets not logged.") for move in found["moves"]]
     if not lines:
         lines.append(f"The plan had no training: {planned['focus']}.")
+    suggested = sum(move["sets"] for move in planned["exercises"] if _type(move) == "strength")
+    done = sum(lift.get("setType") != "warm_up" for session in sessions for item in session.get("exercises") or [] for lift in item["sets"])
+    if suggested and done:
+        # Counted here, so that the coach never has to.
+        over = f", {done - suggested} more than planned" if done > suggested else f", {suggested - done} fewer than planned" if done < suggested else ""
+        lines.append(f"Sets that day: {suggested} suggested, {done} done{over}.")
     if "level" in planned:
         lines.insert(0, "The session was made lighter that day, for your sleep and recovery.")
     return lines + ([f"Not in the plan: {', '.join(found['extra'])}."] if found["extra"] else [])
