@@ -1626,7 +1626,7 @@ def test_workout_review_is_written_once_kept_and_reaches_the_coach(client, monke
     assert parts["Verdict"] == "Amount: About 10 sets would have suited."
     assert len(sent) == 2 and "Leg press: 140 kg" in sent[1]["input"][0]["content"]
     asked = json.loads(sent[1]["input"][0]["content"])
-    assert asked["recentWorkouts"] and asked["days"]["days"]
+    assert asked["recentWorkouts"] and asked["days"]["days"] and asked["exercises"][0]["sets"]
     client.post("chat", json={"message": "How was my workout?"})
     found = json.loads(sent[-1]["input"][-1]["output"])
     assert found[0]["workout"] == "Gym" and "To improve" in [part["title"] for part in found[0]["sections"]]
@@ -1801,7 +1801,7 @@ def test_checkin_compares_the_approved_plan_with_what_was_logged(client, monkeyp
     workout = client.get("workouts").json()[0]["id"]
     assert client.get(f"workouts/{workout}/review").json()["sections"][0] == {
         "title": "Suggested and done",
-        "lines": ["Bench press: suggested 2 × 6-8 · 60 kg, did 6 × 60 kg.", "Easy run: suggested 20 minutes, not done.", "Easy walk: suggested 10 minutes, not done."],
+        "lines": ["Bench press: suggested 2 × 6-8 · 60 kg, did 6 × 60 kg.", "Easy run: suggested 20 minutes, not done.", "Easy walk: suggested 10 minutes, not done.", "Sets that day: 2 suggested, 1 done, 1 fewer than planned."],
     }
     client.post("plans", json={})
     draft = settled()

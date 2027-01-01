@@ -269,6 +269,12 @@ def review_lines(workout_id, day, time_zone="UTC"):
     lines = [f"{move['name']}: suggested {move['suggested']}, " + (f"did {move['done']}." if move["done"] else "not done." if move["detail"] else "sets not logged.") for move in found["moves"]]
     if not lines:
         lines.append(f"The plan had no training: {planned['focus']}.")
+    suggested = sum(move["sets"] for move in planned["exercises"] if _type(move) == "strength")
+    done = sum(lift.get("setType") != "warm_up" for session in sessions for item in session.get("exercises") or [] for lift in item["sets"])
+    if suggested and done:
+        # Counted here, so that the coach never has to.
+        over = f", {done - suggested} more than planned" if done > suggested else f", {suggested - done} fewer than planned" if done < suggested else ""
+        lines.append(f"Sets that day: {suggested} suggested, {done} done{over}.")
     if "level" in planned:
         lines.insert(0, "The session was made lighter that day, for your sleep and recovery.")
     return lines + ([f"Not in the plan: {', '.join(found['extra'])}."] if found["extra"] else [])

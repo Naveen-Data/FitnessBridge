@@ -40,7 +40,7 @@ checks: these titles in this order, text at most 30 words each:
 "Next time": the one or two changes that matter most, such as exercise order, weights or sets.
 "Food": the protein and calories still to eat that day and one thing to eat; the day may not be over.
 An exercise done in place of a planned one for the same muscle and movement counts as done. Say when something was not recorded instead of judging it.
-items: with exercises, one for each exercise in order, title its name exactly, text at most 30 words on how its sets went and what to do next time;
+items: with exercises, one for each exercise in exercises in order, title its name there exactly, text at most 30 words on how its sets went and what to do next time;
 keep to the weights and reps under Next time. Without exercises, two to four with the titles that fit, such as Pace, Heart rate, Effort and Next time, at most 30 words each.
 Judge the effort against their recovery that day and their goal."""
 ABOUT_FOOD = """Review one finished day of eating against that day's calorie and protein targets, their goal and what they trained.
@@ -122,7 +122,7 @@ def workout(ident, time_zone, write=False):
     if not said and write and ai.enabled() and _reviewable(row.data):
         try:
             said = _write(key, row.date, mark, ABOUT_WORKOUT, WORKOUT, "Workout review", lambda: {
-                "workout": row.data.get("name"), "type": row.data.get("activityType"), "notes": row.data.get("notes"),
+                "workout": row.data.get("name"), "type": row.data.get("activityType"), "notes": row.data.get("notes"), "exercises": row.data.get("exercises"),
                 "profile": coach_tools.get_profile(), "figures": workout_review.as_text(found),
                 "days": coach_tools.get_days(*_days_back(row.date, 13), time_zone),
                 "recentWorkouts": coach_tools.get_workouts(*_days_back(row.date, 7)),
