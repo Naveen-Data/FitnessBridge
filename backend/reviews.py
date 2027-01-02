@@ -192,7 +192,9 @@ def morning(day, time_zone, write=False):
     with db.engine.connect() as conn:
         # Their goal, targets, equipment and injuries. Not the weight, which is logged often.
         goals = {name: value for name, value in coach_tools._known(coach_tools._goals(conn)).items() if name != "currentWeight"}
-        mark = _mark(planned and planned.get("full", planned), planned and planned.get("level"), slept, goals)
+        # Sleep by the half hour: a night synced while they were still asleep is rewritten as the rest of it arrives.
+        night = int(days["days"][-1]["sleep"] // 30) if slept else None
+        mark = _mark(planned and planned.get("full", planned), planned and planned.get("level"), night, goals)
         said = _stored(conn, key, mark)
     if said or not write or not ai.enabled():
         return said, None
