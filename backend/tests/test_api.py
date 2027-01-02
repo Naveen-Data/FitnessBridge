@@ -1849,6 +1849,7 @@ def test_the_morning_plan_is_only_written_again_when_the_session_changes(client,
     monkeypatch.setattr(reviews, "datetime", type("Noon", (datetime,), {"now": classmethod(lambda cls, zone=None: datetime(today.year, today.month, today.day, 12, tzinfo=zone))}))
     monkeypatch.setattr(plans, "approved", lambda: {"days": [day]})
     monkeypatch.setattr(plans, "_totals", lambda *_: [usual] * 7 + [{**usual, **night}])
+    monkeypatch.setattr(reviews.coach_tools, "get_days", lambda *_: {"days": [dict(night)]})
     monkeypatch.setattr(reviews.ai, "enabled", lambda: True)
     monkeypatch.setattr(reviews.ai, "read", lambda *_: calls.append(1) or {"headline": "x"})
 
@@ -1862,6 +1863,9 @@ def test_the_morning_plan_is_only_written_again_when_the_session_changes(client,
     assert opened(sleep=345) == 1  # still one set less: nothing new to say
     assert opened(hrv=60) == 2  # now half the work
     assert opened(hrv=59) == 2
+    assert opened(sleep=460) == 3  # the rest of the night synced after the plan was written
+    assert opened(sleep=465) == 3
+    assert opened(sleep=500) == 4  # no lighter or heavier session, but the hours it quotes are now wrong
 
 
 def test_todays_session_gets_lighter_after_a_bad_night(client, monkeypatch):
